@@ -1,0 +1,2018 @@
+#include "internal.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static void consider_file(const char *path, int depth);
+static void dig_tree(const char *dir, int depth);
+static int worker_count(void);
+static void say(const char *line);
+
+struct name_list {
+    char **v;
+    int n;
+    int cap;
+};
+
+struct link_slot {
+    ino_t ino;
+    char *path;
+    int hashed;
+    char md5[33];
+    char sha1[41];
+};
+
+struct hash_note {
+    int hashed;
+    const char *md5;
+    const char *sha1;
+    const char *skip;
+};
+
+struct src_ops {
+    void *ctx;
+    int (*getattr)(void *ctx, const char *rel, struct stat *st);
+    int (*readdir)(void *ctx, const char *rel, int (*cb)(void *, const char *), void *user);
+    int (*readlink)(void *ctx, const char *rel, char *buf, size_t buflen);
+    int (*open_file)(void *ctx, const char *rel, uint64_t *fh);
+    int (*pread)(void *ctx, uint64_t fh, void *buf, size_t n, off_t off);
+    void (*release)(void *ctx, uint64_t fh);
+    void (*meta)(void *ctx, const char *rel, FILE *fp);
+};
+
+struct ex {
+    const char *volume;
+    const char *fstype;
+    char content[FM_PATH_MAX];
+    char meta[FM_PATH_MAX];
+    struct link_slot *links;
+    int nlinks;
+    int clinks;
+    unsigned char *buf;
+    size_t buflen;
+    uint64_t max_hash;
+    int files;
+    int directories;
+    int links_n;
+    int skipped;
+    int nest_depth;
+};
+
+static int name_add(void *ctx, const char *name)
+{
+    struct name_list *ns = ctx;
+    char *copy;
+    char **nv;
+    int cap;
+
+    if (!name || !name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return 0;
+    if (strchr(name, '/') || strchr(name, '\\'))
+        return 0;
+    if (strlen(name) > 255)
+        return 0;
+    if (ns->n == ns->cap) {
+        cap = ns->cap ? ns->cap * 2 : 32;
+        nv = realloc(ns->v, (size_t)cap * sizeof *nv);
+        if (!nv)
+            return 1;
+        ns->v = nv;
+        ns->cap = cap;
+    }
+    copy = strdup(name);
+    if (!copy)
+        return 1;
+    ns->v[ns->n++] = copy;
+    return 0;
+}
+
+static void name_free(struct name_list *ns)
+{
+    int i;
+    for (i = 0; i < ns->n; i++)
+        free(ns->v[i]);
+    free(ns->v);
+}
+
+static int join_under(const char *root, const char *rel, char *out, size_t outlen)
+{
+    int n;
+    if (!rel || !rel[0])
+        n = snprintf(out, outlen, "%s", root);
+    else
+        n = snprintf(out, outlen, "%s/%s", root, rel);
+    return n > 0 && (size_t)n < outlen ? 0 : -1;
+}
+
+static int child_rel(const char *rel, const char *name, char *out, size_t outlen)
+{
+    int n;
+    if (rel && rel[0])
+        n = snprintf(out, outlen, "%s/%s", rel, name);
+    else
+        n = snprintf(out, outlen, "%s", name);
+    return n > 0 && (size_t)n < outlen ? 0 : -1;
+}
+
+static void json_escape(FILE *fp, const char *s)
+{
+    const unsigned char *p = (const unsigned char *)(s ? s : "");
+    fputc('"', fp);
+    for (; *p; p++) {
+        if (*p == '"' || *p == '\\')
+            fprintf(fp, "\\%c", *p);
+        else if (*p == '\n')
+            fputs("\\n", fp);
+        else if (*p == '\r')
+            fputs("\\r", fp);
+        else if (*p == '\t')
+            fputs("\\t", fp);
+        else if (*p < 0x20)
+            fprintf(fp, "\\u%04x", *p);
+        else
+            fputc(*p, fp);
+    }
+    fputc('"', fp);
+}
+
+static const char *kind_name(mode_t mode)
+{
+    if (S_ISREG(mode))
+        return "file";
+    if (S_ISDIR(mode))
+        return "directory";
+    if (S_ISLNK(mode))
+        return "link";
+    if (S_ISFIFO(mode))
+        return "fifo";
+    if (S_ISSOCK(mode))
+        return "socket";
+    if (S_ISCHR(mode))
+        return "char";
+    if (S_ISBLK(mode))
+        return "block";
+    return "other";
+}
+
+static void stamp_of(const struct stat *st, struct timespec ts[2])
+{
+    ts[0] = st->st_atim;
+    ts[1] = st->st_mtim;
+}
+
+static void own_path(const char *path, int directory, int symlink_node)
+{
+    uid_t uid;
+    gid_t gid;
+    fm_invoking_user(&uid, &gid);
+    lchown(path, uid, gid);
+    if (!symlink_node)
+        chmod(path, directory ? 0755 : 0644);
+}
+
+static int make_export_dir(const char *path)
+{
+    mode_t old;
+    int rc;
+    int err;
+
+    old = umask(0);
+    rc = mkdir(path, 0755);
+    err = errno;
+    umask(old);
+    if (rc != 0) {
+        struct stat st;
+        if (err != EEXIST || lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            errno = err;
+            return -1;
+        }
+    }
+    own_path(path, 1, 0);
+    return 0;
+}
+
+static void settle_node(const char *path, const struct stat *st, int symlink_node)
+{
+    struct timespec ts[2];
+    stamp_of(st, ts);
+    own_path(path, S_ISDIR(st->st_mode), symlink_node);
+    utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW);
+}
+
+static void settle_fd(int fd, const struct stat *st)
+{
+    struct timespec ts[2];
+    uid_t uid;
+    gid_t gid;
+    fm_invoking_user(&uid, &gid);
+    stamp_of(st, ts);
+    fchown(fd, uid, gid);
+    fchmod(fd, 0644);
+    futimens(fd, ts);
+}
+
+static void original_path(const char *rel, char *out, size_t outlen)
+{
+    int n;
+    if (!rel || !rel[0])
+        n = snprintf(out, outlen, "/");
+    else
+        n = snprintf(out, outlen, "/%s", rel);
+    if (n < 0 || (size_t)n >= outlen)
+        snprintf(out, outlen, "/");
+}
+
+static int write_meta(struct ex *ex, struct src_ops *src, const char *rel, const char *name, const struct stat *st,
+                      const char *link, const char *error, const struct hash_note *hash)
+{
+    char path[FM_PATH_MAX];
+    char orig[FM_PATH_MAX];
+    FILE *fp;
+    if (join_under(ex->meta, rel, path, sizeof path) != 0)
+        return -1;
+    fp = fopen(path, "wx");
+    if (!fp)
+        return -1;
+    original_path(rel, orig, sizeof orig);
+    fprintf(fp, "{\n  \"volume\": ");
+    json_escape(fp, ex->volume);
+    fprintf(fp, ",\n  \"path\": ");
+    json_escape(fp, orig);
+    fprintf(fp, ",\n  \"name\": ");
+    json_escape(fp, name ? name : "");
+    fprintf(fp,
+            ",\n  \"type\": \"%s\",\n  \"mode\": \"%06o\",\n  \"permissions\": \"%04o\",\n  \"uid\": %llu,\n  \"gid\": %llu,\n",
+            kind_name(st->st_mode), (unsigned)st->st_mode & 0777777u, (unsigned)st->st_mode & 07777u,
+            (unsigned long long)st->st_uid, (unsigned long long)st->st_gid);
+    fprintf(fp, "  \"size\": %llu,\n  \"nlink\": %llu,\n  \"inode\": %llu,\n  \"rdev\": %llu,\n",
+            (unsigned long long)st->st_size, (unsigned long long)st->st_nlink, (unsigned long long)st->st_ino,
+            (unsigned long long)st->st_rdev);
+    fprintf(fp, "  \"blocks\": %llu,\n  \"blksize\": %llu,\n", (unsigned long long)st->st_blocks,
+            (unsigned long long)st->st_blksize);
+    fprintf(fp, "  \"atime\": %lld,\n  \"atime_nsec\": %ld,\n  \"mtime\": %lld,\n  \"mtime_nsec\": %ld,\n",
+            (long long)st->st_atim.tv_sec, st->st_atim.tv_nsec, (long long)st->st_mtim.tv_sec, st->st_mtim.tv_nsec);
+    fprintf(fp, "  \"ctime\": %lld,\n  \"ctime_nsec\": %ld,\n", (long long)st->st_ctim.tv_sec, st->st_ctim.tv_nsec);
+    fprintf(fp, "  \"hash_limit\": %llu,\n", (unsigned long long)ex->max_hash);
+    if (hash && hash->hashed && hash->md5 && hash->sha1) {
+        fprintf(fp, "  \"md5\": \"%s\",\n  \"sha1\": \"%s\"", hash->md5, hash->sha1);
+    } else {
+        fprintf(fp, "  \"md5\": null,\n  \"sha1\": null");
+        if (hash && hash->skip && hash->skip[0]) {
+            fprintf(fp, ",\n  \"hash_skipped\": ");
+            json_escape(fp, hash->skip);
+        }
+    }
+    if (link) {
+        fprintf(fp, ",\n  \"link\": ");
+        json_escape(fp, link);
+    }
+    if (error && error[0]) {
+        fprintf(fp, ",\n  \"error\": ");
+        json_escape(fp, error);
+    }
+    fprintf(fp, ",\n  \"filesystem\": ");
+    if (src && src->meta)
+        src->meta(src->ctx, rel ? rel : "", fp);
+    else
+        fprintf(fp, "{\"fstype\":\"%s\"}", ex->fstype ? ex->fstype : "");
+    fprintf(fp, "\n}\n");
+    if (fclose(fp) != 0) {
+        unlink(path);
+        return -1;
+    }
+    settle_node(path, st, 0);
+    return 0;
+}
+
+static struct link_slot *seen_link(struct ex *ex, ino_t ino)
+{
+    int i;
+    if (!ino)
+        return NULL;
+    for (i = 0; i < ex->nlinks; i++) {
+        if (ex->links[i].ino == ino)
+            return &ex->links[i];
+    }
+    return NULL;
+}
+
+static int remember_file(struct ex *ex, ino_t ino, const char *path, int hashed, const char *md5, const char *sha1)
+{
+    struct link_slot *nv;
+    struct link_slot *slot;
+    char *copy;
+    if (!ino)
+        return 0;
+    if (ex->nlinks == ex->clinks) {
+        int cap = ex->clinks ? ex->clinks * 2 : 16;
+        nv = realloc(ex->links, (size_t)cap * sizeof *nv);
+        if (!nv)
+            return -1;
+        ex->links = nv;
+        ex->clinks = cap;
+    }
+    copy = strdup(path);
+    if (!copy)
+        return -1;
+    slot = &ex->links[ex->nlinks];
+    memset(slot, 0, sizeof *slot);
+    slot->ino = ino;
+    slot->path = copy;
+    slot->hashed = hashed;
+    if (hashed && md5 && sha1) {
+        snprintf(slot->md5, sizeof slot->md5, "%s", md5);
+        snprintf(slot->sha1, sizeof slot->sha1, "%s", sha1);
+    }
+    ex->nlinks++;
+    return 0;
+}
+
+static void free_links(struct ex *ex)
+{
+    int i;
+    for (i = 0; i < ex->nlinks; i++)
+        free(ex->links[i].path);
+    free(ex->links);
+    ex->links = NULL;
+    ex->nlinks = 0;
+    ex->clinks = 0;
+}
+
+static int copy_bytes(struct ex *ex, struct src_ops *src, const char *rel, const struct stat *st, const char *dest,
+                       int *hashed, char md5[33], char sha1[41])
+{
+    uint64_t fh = 0;
+    int fd;
+    off_t off = 0;
+    int rc = 0;
+    fm_hash hash;
+    int do_hash = (uint64_t)st->st_size <= ex->max_hash;
+    *hashed = 0;
+    md5[0] = '\0';
+    sha1[0] = '\0';
+    if (do_hash)
+        fm_hash_init(&hash);
+    rc = src->open_file(src->ctx, rel, &fh);
+    if (rc != 0)
+        return rc;
+    fd = open(dest, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        src->release(src->ctx, fh);
+        return -errno;
+    }
+    while ((uint64_t)off < (uint64_t)st->st_size) {
+        size_t want = ex->buflen;
+        int n;
+        int put = 0;
+        if ((uint64_t)st->st_size - (uint64_t)off < want)
+            want = (size_t)(st->st_size - off);
+        n = src->pread(src->ctx, fh, ex->buf, want, off);
+        if (n < 0) {
+            rc = n;
+            break;
+        }
+        if (n == 0) {
+            rc = -EIO;
+            break;
+        }
+        if (do_hash)
+            fm_hash_update(&hash, ex->buf, (size_t)n);
+        while (put < n) {
+            ssize_t w = write(fd, ex->buf + put, (size_t)(n - put));
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                rc = -errno;
+                break;
+            }
+            if (w == 0) {
+                rc = -EIO;
+                break;
+            }
+            put += (int)w;
+        }
+        if (rc != 0)
+            break;
+        off += n;
+    }
+    src->release(src->ctx, fh);
+    if (rc == 0) {
+        settle_fd(fd, st);
+        if (do_hash) {
+            fm_hash_hex(&hash, md5, sha1);
+            *hashed = 1;
+        }
+    }
+    close(fd);
+    if (rc != 0)
+        unlink(dest);
+    return rc;
+}
+
+static int export_node(struct ex *ex, struct src_ops *src, const char *rel, const char *name, int depth);
+
+static int export_dir(struct ex *ex, struct src_ops *src, const char *rel, const struct stat *st, int depth)
+{
+    struct name_list ns;
+    char content[FM_PATH_MAX];
+    char meta[FM_PATH_MAX];
+    int i;
+    int rc = 0;
+
+    memset(&ns, 0, sizeof ns);
+    if (rel[0]) {
+        if (join_under(ex->content, rel, content, sizeof content) != 0 ||
+            join_under(ex->meta, rel, meta, sizeof meta) != 0)
+            return -1;
+        if (make_export_dir(content) != 0 || make_export_dir(meta) != 0)
+            return -1;
+    }
+    if (src->readdir(src->ctx, rel, name_add, &ns) != 0)
+        rc = -1;
+    for (i = 0; rc == 0 && i < ns.n; i++) {
+        char child[FM_PATH_MAX];
+        if (child_rel(rel, ns.v[i], child, sizeof child) != 0) {
+            ex->skipped++;
+            continue;
+        }
+        if (export_node(ex, src, child, ns.v[i], depth + 1) != 0)
+            ex->skipped++;
+    }
+    name_free(&ns);
+    if (rel[0]) {
+        settle_node(content, st, 0);
+        settle_node(meta, st, 0);
+    } else {
+        settle_node(ex->content, st, 0);
+        settle_node(ex->meta, st, 0);
+    }
+    ex->directories++;
+    return rc;
+}
+
+static void hash_bytes(const void *data, size_t n, uint64_t limit, struct hash_note *hn, char md5[33], char sha1[41])
+{
+    fm_hash hash;
+    memset(hn, 0, sizeof *hn);
+    if ((uint64_t)n > limit) {
+        hn->skip = "larger than the hash limit";
+        return;
+    }
+    fm_hash_init(&hash);
+    if (n)
+        fm_hash_update(&hash, data, n);
+    fm_hash_hex(&hash, md5, sha1);
+    hn->hashed = 1;
+    hn->md5 = md5;
+    hn->sha1 = sha1;
+}
+
+static int export_node(struct ex *ex, struct src_ops *src, const char *rel, const char *name, int depth)
+{
+    struct stat st;
+    struct hash_note hn;
+    struct link_slot *prev;
+    char dest[FM_PATH_MAX];
+    char target[FM_PATH_MAX];
+    char md5[33];
+    char sha1[41];
+    int hashed = 0;
+    int rc;
+
+    if (depth > 128) {
+        ex->skipped++;
+        return 0;
+    }
+    memset(&st, 0, sizeof st);
+    memset(&hn, 0, sizeof hn);
+    rc = src->getattr(src->ctx, rel, &st);
+    if (rc != 0) {
+        ex->skipped++;
+        return 0;
+    }
+    if (S_ISDIR(st.st_mode))
+        return export_dir(ex, src, rel, &st, depth);
+    if (join_under(ex->content, rel, dest, sizeof dest) != 0) {
+        ex->skipped++;
+        return 0;
+    }
+    target[0] = '\0';
+    md5[0] = '\0';
+    sha1[0] = '\0';
+    if (S_ISLNK(st.st_mode)) {
+        if (src->readlink(src->ctx, rel, target, sizeof target) != 0) {
+            hn.skip = "no file contents";
+            write_meta(ex, src, rel, name, &st, NULL, "cannot read link", &hn);
+            ex->skipped++;
+            return 0;
+        }
+        hash_bytes(target, strlen(target), ex->max_hash, &hn, md5, sha1);
+        if (symlink(target, dest) != 0) {
+            write_meta(ex, src, rel, name, &st, target, "cannot create symlink", &hn);
+            ex->skipped++;
+            return 0;
+        }
+        settle_node(dest, &st, 1);
+        write_meta(ex, src, rel, name, &st, target, NULL, &hn);
+        ex->links_n++;
+        return 0;
+    }
+    if (S_ISREG(st.st_mode)) {
+        prev = st.st_nlink > 1 ? seen_link(ex, st.st_ino) : NULL;
+        if (prev) {
+            if (link(prev->path, dest) != 0) {
+                hn.skip = (uint64_t)st.st_size > ex->max_hash ? "larger than the hash limit" : "no file contents";
+                write_meta(ex, src, rel, name, &st, NULL, "cannot create hard link", &hn);
+                ex->skipped++;
+                return 0;
+            }
+            if (prev->hashed) {
+                hn.hashed = 1;
+                hn.md5 = prev->md5;
+                hn.sha1 = prev->sha1;
+            } else {
+                hn.skip = (uint64_t)st.st_size > ex->max_hash ? "larger than the hash limit" : "no file contents";
+            }
+            write_meta(ex, src, rel, name, &st, NULL, NULL, &hn);
+            ex->links_n++;
+            return 0;
+        }
+        rc = copy_bytes(ex, src, rel, &st, dest, &hashed, md5, sha1);
+        if (rc != 0) {
+            hn.skip = (uint64_t)st.st_size > ex->max_hash ? "larger than the hash limit" : "no file contents";
+            write_meta(ex, src, rel, name, &st, NULL, "cannot copy file", &hn);
+            ex->skipped++;
+            return 0;
+        }
+        if (hashed) {
+            hn.hashed = 1;
+            hn.md5 = md5;
+            hn.sha1 = sha1;
+        } else {
+            hn.skip = "larger than the hash limit";
+        }
+        if (st.st_nlink > 1)
+            remember_file(ex, st.st_ino, dest, hashed, md5, sha1);
+        write_meta(ex, src, rel, name, &st, NULL, NULL, &hn);
+        ex->files++;
+        return 0;
+    }
+    if (S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode)) {
+        hn.skip = "no file contents";
+        if (mknod(dest, st.st_mode, st.st_rdev) != 0) {
+            write_meta(ex, src, rel, name, &st, NULL, "cannot create special file", &hn);
+            ex->skipped++;
+            return 0;
+        }
+        settle_node(dest, &st, 0);
+        write_meta(ex, src, rel, name, &st, NULL, NULL, &hn);
+        ex->files++;
+        return 0;
+    }
+    hn.skip = "no file contents";
+    write_meta(ex, src, rel, name, &st, NULL, "not copied", &hn);
+    ex->skipped++;
+    return 0;
+}
+
+static int vol_getattr(void *ctx, const char *rel, struct stat *st)
+{
+    return fm_volfs_getattr(ctx, rel, st);
+}
+
+static int vol_readdir(void *ctx, const char *rel, int (*cb)(void *, const char *), void *user)
+{
+    return fm_volfs_readdir(ctx, rel, cb, user);
+}
+
+static int vol_readlink(void *ctx, const char *rel, char *buf, size_t buflen)
+{
+    return fm_volfs_readlink(ctx, rel, buf, buflen);
+}
+
+static int vol_open(void *ctx, const char *rel, uint64_t *fh)
+{
+    return fm_volfs_open_file(ctx, rel, fh);
+}
+
+static int vol_pread(void *ctx, uint64_t fh, void *buf, size_t n, off_t off)
+{
+    return fm_volfs_pread(ctx, fh, buf, n, off);
+}
+
+static void vol_release(void *ctx, uint64_t fh)
+{
+    fm_volfs_release(ctx, fh);
+}
+
+static void vol_meta(void *ctx, const char *rel, FILE *fp)
+{
+    fm_volfs_meta(ctx, rel, fp);
+}
+
+struct dir_src {
+    char root[FM_PATH_MAX];
+};
+
+static int dir_full(struct dir_src *d, const char *rel, char *out, size_t outlen)
+{
+    return join_under(d->root, rel, out, outlen);
+}
+
+static int dir_getattr(void *ctx, const char *rel, struct stat *st)
+{
+    char full[FM_PATH_MAX];
+    if (dir_full(ctx, rel, full, sizeof full) != 0)
+        return -ENAMETOOLONG;
+    if (lstat(full, st) != 0)
+        return -errno;
+    return 0;
+}
+
+static int dir_readdir(void *ctx, const char *rel, int (*cb)(void *, const char *), void *user)
+{
+    char full[FM_PATH_MAX];
+    DIR *d;
+    struct dirent *de;
+    if (dir_full(ctx, rel, full, sizeof full) != 0)
+        return -ENAMETOOLONG;
+    d = opendir(full);
+    if (!d)
+        return -errno;
+    while ((de = readdir(d)) != NULL) {
+        if (cb(user, de->d_name) != 0)
+            break;
+    }
+    closedir(d);
+    return 0;
+}
+
+static int dir_readlink(void *ctx, const char *rel, char *buf, size_t buflen)
+{
+    char full[FM_PATH_MAX];
+    ssize_t n;
+    if (buflen == 0)
+        return -EINVAL;
+    if (dir_full(ctx, rel, full, sizeof full) != 0)
+        return -ENAMETOOLONG;
+    n = readlink(full, buf, buflen - 1);
+    if (n < 0)
+        return -errno;
+    buf[n] = '\0';
+    return 0;
+}
+
+static int dir_open(void *ctx, const char *rel, uint64_t *fh)
+{
+    char full[FM_PATH_MAX];
+    int fd;
+    if (dir_full(ctx, rel, full, sizeof full) != 0)
+        return -ENAMETOOLONG;
+    fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+    *fh = (uint64_t)fd + 1;
+    return 0;
+}
+
+static int dir_pread(void *ctx, uint64_t fh, void *buf, size_t n, off_t off)
+{
+    ssize_t got;
+    (void)ctx;
+    if (fh == 0)
+        return -EBADF;
+    got = pread((int)fh - 1, buf, n, off);
+    if (got < 0)
+        return -errno;
+    return (int)got;
+}
+
+static void dir_release(void *ctx, uint64_t fh)
+{
+    (void)ctx;
+    if (fh > 0)
+        close((int)fh - 1);
+}
+
+static int export_tree(struct ex *ex, struct src_ops *src)
+{
+    if (make_export_dir(ex->content) != 0 || make_export_dir(ex->meta) != 0)
+        return -1;
+    return export_node(ex, src, "", ex->volume, 0);
+}
+
+static int export_fs(struct ex *ex, const char *fstype, const char *spec, char *err, size_t errlen)
+{
+    fm_volfs *fs = NULL;
+    struct src_ops ops;
+    int rc;
+    if (fm_volfs_open(fstype, spec, &fs, err, errlen) != 0)
+        return -1;
+    memset(&ops, 0, sizeof ops);
+    ops.ctx = fs;
+    ops.getattr = vol_getattr;
+    ops.readdir = vol_readdir;
+    ops.readlink = vol_readlink;
+    ops.open_file = vol_open;
+    ops.pread = vol_pread;
+    ops.release = vol_release;
+    ops.meta = vol_meta;
+    rc = export_tree(ex, &ops);
+    fm_volfs_close(fs);
+    return rc;
+}
+
+static int export_dirsrc(struct ex *ex, const char *root)
+{
+    struct dir_src src;
+    struct src_ops ops;
+    snprintf(src.root, sizeof src.root, "%s", root);
+    memset(&ops, 0, sizeof ops);
+    ops.ctx = &src;
+    ops.getattr = dir_getattr;
+    ops.readdir = dir_readdir;
+    ops.readlink = dir_readlink;
+    ops.open_file = dir_open;
+    ops.pread = dir_pread;
+    ops.release = dir_release;
+    return export_tree(ex, &ops);
+}
+
+static int volumes_file(const char *stage, char *out, size_t outlen)
+{
+    fm_session_info info[64];
+    char resolved[FM_PATH_MAX];
+    const char *needle = stage;
+    int n;
+    int i;
+    if (fm_realpath(stage, resolved, sizeof resolved) == 0)
+        needle = resolved;
+    n = fm_sessions(info, 64);
+    for (i = 0; i < n; i++) {
+        int wr;
+        if (strcmp(info[i].mountpoint, needle) != 0)
+            continue;
+        wr = snprintf(out, outlen, "%s/%s/volumes", fm_state_root(), info[i].id);
+        return wr > 0 && (size_t)wr < outlen ? 0 : -1;
+    }
+    return -1;
+}
+
+/* Hand the finished tree to the user who launched the program. Directories stay
+ * writable by that user so the tree can be entered and removed. Files stay
+ * non-executable. Symlinks are not followed. Source timestamps are kept. */
+static void grant_tree(const char *path)
+{
+    struct stat st;
+    struct timespec ts[2];
+    DIR *d;
+    struct dirent *de;
+
+    if (!path || !path[0] || lstat(path, &st) != 0)
+        return;
+    ts[0] = st.st_atim;
+    ts[1] = st.st_mtim;
+    own_path(path, S_ISDIR(st.st_mode), S_ISLNK(st.st_mode));
+    utimensat(AT_FDCWD, path, ts, S_ISLNK(st.st_mode) ? AT_SYMLINK_NOFOLLOW : 0);
+    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode))
+        return;
+    d = opendir(path);
+    if (!d)
+        return;
+    while ((de = readdir(d)) != NULL) {
+        char child[FM_PATH_MAX];
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        if (snprintf(child, sizeof child, "%s/%s", path, de->d_name) >= (int)sizeof child)
+            continue;
+        grant_tree(child);
+    }
+    closedir(d);
+}
+
+static int hash_file(const char *path, uint64_t limit, int *hashed, char md5[33], char sha1[41], const char **skip)
+{
+    struct stat st;
+    unsigned char *buf;
+    fm_hash hash;
+    int fd;
+    uint64_t got = 0;
+    const size_t buflen = 1024 * 1024;
+
+    *hashed = 0;
+    md5[0] = '\0';
+    sha1[0] = '\0';
+    *skip = NULL;
+    if (stat(path, &st) != 0)
+        return -1;
+    if ((uint64_t)st.st_size > limit) {
+        *skip = "larger than the hash limit";
+        return 0;
+    }
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    buf = malloc(buflen);
+    if (!buf) {
+        close(fd);
+        return -1;
+    }
+    fm_hash_init(&hash);
+    for (;;) {
+        ssize_t n = read(fd, buf, buflen);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            free(buf);
+            close(fd);
+            return -1;
+        }
+        if (n == 0)
+            break;
+        fm_hash_update(&hash, buf, (size_t)n);
+        got += (uint64_t)n;
+    }
+    free(buf);
+    close(fd);
+    if (got != (uint64_t)st.st_size) {
+        errno = EIO;
+        return -1;
+    }
+    fm_hash_hex(&hash, md5, sha1);
+    *hashed = 1;
+    return 0;
+}
+
+struct carved_row {
+    char *name;
+    char *how;
+    char *puid;
+    char *format;
+    uint64_t offset;
+    uint64_t length;
+    int hashed;
+    int rc;
+    int errn;
+    char md5[33];
+    char sha1[41];
+    const char *skip;
+};
+
+struct carve_pool {
+    struct carved_row *rows;
+    int n;
+    int next;
+    int failed;
+    const char *content;
+    uint64_t max_hash;
+    pthread_mutex_t mu;
+};
+
+static void hash_carved_rows(struct carve_pool *pool)
+{
+    for (;;) {
+        char src[FM_PATH_MAX];
+        int i;
+        pthread_mutex_lock(&pool->mu);
+        if (pool->failed || pool->next >= pool->n) {
+            pthread_mutex_unlock(&pool->mu);
+            return;
+        }
+        i = pool->next++;
+        pthread_mutex_unlock(&pool->mu);
+        if (snprintf(src, sizeof src, "%s/%s", pool->content, pool->rows[i].name) >= (int)sizeof src) {
+            pool->rows[i].rc = -1;
+            pool->rows[i].errn = ENAMETOOLONG;
+            pthread_mutex_lock(&pool->mu);
+            pool->failed = 1;
+            pthread_mutex_unlock(&pool->mu);
+            return;
+        }
+        pool->rows[i].rc = hash_file(src, pool->max_hash, &pool->rows[i].hashed, pool->rows[i].md5, pool->rows[i].sha1,
+                                     &pool->rows[i].skip);
+        if (pool->rows[i].rc != 0) {
+            pool->rows[i].errn = errno;
+            pthread_mutex_lock(&pool->mu);
+            pool->failed = 1;
+            pthread_mutex_unlock(&pool->mu);
+            return;
+        }
+    }
+}
+
+static void *hash_carved_thread(void *arg)
+{
+    hash_carved_rows(arg);
+    return NULL;
+}
+
+static int split_tabs(char *line, char **fields, int nfields)
+{
+    int n = 0;
+    char *p = line;
+    if (!line[0])
+        return 0;
+    fields[n++] = p;
+    while (*p && n < nfields) {
+        if (*p == '\t') {
+            *p = '\0';
+            fields[n++] = p + 1;
+        }
+        p++;
+    }
+    return n;
+}
+
+static int write_carved_meta(const char *meta_dir, const char *file, uint64_t offset, uint64_t length, const char *how,
+                             const char *puid, const char *format, const char *version, uint64_t max_hash, int hashed,
+                             const char *md5, const char *sha1, const char *skip)
+{
+    char path[FM_PATH_MAX];
+    FILE *fp;
+    if (snprintf(path, sizeof path, "%s/%s", meta_dir, file) >= (int)sizeof path)
+        return -1;
+    fp = fopen(path, "wx");
+    if (!fp)
+        return -1;
+    fprintf(fp, "{\n  \"volume\": ");
+    json_escape(fp, "carved");
+    fprintf(fp, ",\n  \"name\": ");
+    json_escape(fp, file);
+    fprintf(fp, ",\n  \"size\": %llu,\n  \"offset\": %llu,\n  \"length\": %llu,\n  \"how\": ",
+            (unsigned long long)length, (unsigned long long)offset, (unsigned long long)length);
+    json_escape(fp, how ? how : "");
+    fprintf(fp, ",\n  \"puid\": ");
+    json_escape(fp, puid ? puid : "");
+    fprintf(fp, ",\n  \"format\": ");
+    json_escape(fp, format ? format : "");
+    fprintf(fp, ",\n  \"pronom\": ");
+    json_escape(fp, version ? version : "");
+    fprintf(fp, ",\n  \"hash_limit\": %llu,\n", (unsigned long long)max_hash);
+    if (hashed && md5 && sha1)
+        fprintf(fp, "  \"md5\": \"%s\",\n  \"sha1\": \"%s\"\n}\n", md5, sha1);
+    else {
+        fprintf(fp, "  \"md5\": null,\n  \"sha1\": null");
+        if (skip && skip[0]) {
+            fprintf(fp, ",\n  \"hash_skipped\": ");
+            json_escape(fp, skip);
+        }
+        fprintf(fp, "\n}\n");
+    }
+    if (fclose(fp) != 0) {
+        unlink(path);
+        return -1;
+    }
+    return 0;
+}
+
+/* Carve writes a flat directory plus manifest.tsv. Export keeps the bytes in
+ * content-carved and the same names as JSON in meta-carved. */
+static int publish_carved(const char *content, const char *meta, uint64_t max_hash, const char *version, char *err,
+                          size_t errlen)
+{
+    char manpath[FM_PATH_MAX];
+    FILE *fp;
+    char *line = NULL;
+    size_t cap = 0;
+    int rc = 0;
+
+    if (make_export_dir(meta) != 0) {
+        snprintf(err, errlen, "cannot create %s: %s", meta, strerror(errno));
+        say(err);
+        return 0;
+    }
+    if (snprintf(manpath, sizeof manpath, "%s/manifest.tsv", content) >= (int)sizeof manpath) {
+        say("cannot read the carve manifest: destination path is too long");
+        return 0;
+    }
+    fp = fopen(manpath, "r");
+    if (!fp) {
+        snprintf(err, errlen, "cannot read %s: %s", manpath, strerror(errno));
+        say(err);
+        return 0;
+    }
+    struct carved_row *rows = NULL;
+    int nrows = 0;
+    int caprows = 0;
+    struct carve_pool pool;
+    int threads;
+    int t;
+    pthread_t *th = NULL;
+
+    while (rc == 0 && getline(&line, &cap, fp) >= 0) {
+        char *fields[7];
+        struct carved_row *row;
+        int n;
+        char *nl;
+        nl = strchr(line, '\n');
+        if (nl)
+            *nl = '\0';
+        nl = strchr(line, '\r');
+        if (nl)
+            *nl = '\0';
+        if (!line[0] || strncmp(line, "index\t", 6) == 0)
+            continue;
+        n = split_tabs(line, fields, 7);
+        if (n != 7 || !fields[6][0] || strchr(fields[6], '/') || strchr(fields[6], '\\')) {
+            say("cannot use one line of the carve manifest");
+            continue;
+        }
+        if (nrows == caprows) {
+            int next = caprows ? caprows * 2 : 64;
+            struct carved_row *grown = realloc(rows, (size_t)next * sizeof *rows);
+            if (!grown) {
+                say("cannot store another carved file");
+                break;
+            }
+            rows = grown;
+            caprows = next;
+        }
+        row = &rows[nrows];
+        memset(row, 0, sizeof *row);
+        row->name = strdup(fields[6]);
+        row->how = strdup(fields[3]);
+        row->puid = strdup(fields[4]);
+        row->format = strdup(fields[5]);
+        row->offset = strtoull(fields[1], NULL, 10);
+        row->length = strtoull(fields[2], NULL, 10);
+        if (!row->name || !row->how || !row->puid || !row->format) {
+            free(row->name);
+            free(row->how);
+            free(row->puid);
+            free(row->format);
+            say("cannot store another carved file");
+            break;
+        }
+        nrows++;
+    }
+    free(line);
+    fclose(fp);
+    fp = NULL;
+    if (rc == 0 && nrows > 0) {
+        memset(&pool, 0, sizeof pool);
+        pool.rows = rows;
+        pool.n = nrows;
+        pool.content = content;
+        pool.max_hash = max_hash;
+        pthread_mutex_init(&pool.mu, NULL);
+        threads = worker_count();
+        if (threads > nrows)
+            threads = nrows;
+        if (threads < 1)
+            threads = 1;
+        if (threads > 1)
+            th = calloc((size_t)(threads - 1), sizeof *th);
+        t = 0;
+        if (th) {
+            for (; t < threads - 1; t++) {
+                if (pthread_create(&th[t], NULL, hash_carved_thread, &pool) != 0)
+                    break;
+            }
+        }
+        hash_carved_rows(&pool);
+        while (t > 0) {
+            t--;
+            pthread_join(th[t], NULL);
+        }
+        free(th);
+        pthread_mutex_destroy(&pool.mu);
+        if (pool.failed) {
+            for (t = 0; t < nrows; t++) {
+                if (rows[t].rc != 0) {
+                    snprintf(err, errlen, "cannot hash %s: %s", rows[t].name, strerror(rows[t].errn));
+                    say(err);
+                }
+            }
+        }
+    }
+    for (t = 0; t < nrows; t++) {
+        char msg[FM_PATH_MAX + 64];
+        if (rows[t].rc != 0)
+            continue;
+        if (write_carved_meta(meta, rows[t].name, rows[t].offset, rows[t].length, rows[t].how, rows[t].puid,
+                              rows[t].format, version, max_hash, rows[t].hashed, rows[t].md5, rows[t].sha1,
+                              rows[t].skip) != 0) {
+            snprintf(msg, sizeof msg, "cannot write metadata for %s", rows[t].name);
+            say(msg);
+        }
+    }
+    for (t = 0; t < nrows; t++) {
+        free(rows[t].name);
+        free(rows[t].how);
+        free(rows[t].puid);
+        free(rows[t].format);
+    }
+    free(rows);
+    if (fp)
+        fclose(fp);
+    if (rc == 0)
+        unlink(manpath);
+    return 0;
+}
+
+static pthread_mutex_t print_mu;
+static pthread_mutex_t disk_mu;
+static pthread_once_t print_once = PTHREAD_ONCE_INIT;
+
+static void init_print_mu(void)
+{
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&print_mu, &attr);
+    pthread_mutex_init(&disk_mu, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+
+static void note(const fm_mount_opts *opt, const char *line)
+{
+    pthread_once(&print_once, init_print_mu);
+    pthread_mutex_lock(&print_mu);
+    if (opt && opt->on_info && line)
+        opt->on_info(line, opt->info_ctx);
+    pthread_mutex_unlock(&print_mu);
+}
+
+static int ewf_leaf(const char *name, const char **leaf)
+{
+    int i;
+    if (!name)
+        return 0;
+    for (i = 0; i < 32; i++) {
+        char c = name[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return 0;
+    }
+    if (name[32] != '_' || !name[33])
+        return 0;
+    if (leaf)
+        *leaf = name + 33;
+    return 1;
+}
+
+static int export_pair(const char *dest, const char *name, char *content, size_t clen, char *meta, size_t mlen)
+{
+    const char *leaf = NULL;
+    if (ewf_leaf(name, &leaf)) {
+        if (snprintf(content, clen, "%s/%.*s_content_%s", dest, 32, name, leaf) >= (int)clen)
+            return -1;
+        if (snprintf(meta, mlen, "%s/%.*s_meta_%s", dest, 32, name, leaf) >= (int)mlen)
+            return -1;
+        return 0;
+    }
+    if (name && strncmp(name, "span_", 5) == 0 && name[5]) {
+        if (snprintf(content, clen, "%s/span_content_%s", dest, name + 5) >= (int)clen)
+            return -1;
+        if (snprintf(meta, mlen, "%s/span_meta_%s", dest, name + 5) >= (int)mlen)
+            return -1;
+        return 0;
+    }
+    if (snprintf(content, clen, "%s/content-%s", dest, name) >= (int)clen)
+        return -1;
+    if (snprintf(meta, mlen, "%s/meta-%s", dest, name) >= (int)mlen)
+        return -1;
+    return 0;
+}
+
+static int copy_volumes(const char *stage, const char *dest, const fm_mount_opts *opt, fm_export_report *rep,
+                        char *err, size_t errlen)
+{
+    char path[FM_PATH_MAX];
+    FILE *fp;
+    char *line = NULL;
+    size_t cap = 0;
+    struct ex ex;
+    unsigned char *buf;
+
+    if (volumes_file(stage, path, sizeof path) != 0) {
+        snprintf(err, errlen, "cannot find the prepared volumes");
+        return -1;
+    }
+    fp = fopen(path, "r");
+    if (!fp)
+        return 0;
+    buf = malloc(1024 * 1024);
+    if (!buf) {
+        fclose(fp);
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    while (getline(&line, &cap, fp) >= 0) {
+        char *name;
+        char *kind;
+        char *fstype;
+        char *spec;
+        char *tab;
+        char msg[160];
+        name = line;
+        tab = strchr(name, '\t');
+        if (!tab)
+            continue;
+        *tab = '\0';
+        kind = tab + 1;
+        tab = strchr(kind, '\t');
+        if (!tab)
+            continue;
+        *tab = '\0';
+        fstype = tab + 1;
+        tab = strchr(fstype, '\t');
+        if (!tab)
+            continue;
+        *tab = '\0';
+        spec = tab + 1;
+        tab = strchr(spec, '\n');
+        if (tab)
+            *tab = '\0';
+        tab = strchr(spec, '\r');
+        if (tab)
+            *tab = '\0';
+        if (!name[0] || !spec[0])
+            continue;
+        memset(&ex, 0, sizeof ex);
+        ex.volume = name;
+        ex.fstype = fstype;
+        ex.buf = buf;
+        ex.buflen = 1024 * 1024;
+        ex.max_hash = opt && opt->max_hash_set ? opt->max_hash : (1024ull * 1024ull * 1024ull);
+        ex.nest_depth = opt && opt->nest_depth_set ? opt->nest_depth : 16;
+        if (ex.nest_depth < 0)
+            ex.nest_depth = 0;
+        if (export_pair(dest, name, ex.content, sizeof ex.content, ex.meta, sizeof ex.meta) != 0) {
+            rep->skipped++;
+            continue;
+        }
+        snprintf(msg, sizeof msg, "copying %s", name);
+        note(opt, msg);
+        err[0] = '\0';
+        if (strcmp(kind, "fs") == 0) {
+            if (export_fs(&ex, fstype, spec, err, errlen) != 0)
+                note(opt, err[0] ? err : "cannot copy volume");
+        } else if (export_dirsrc(&ex, spec) != 0) {
+            note(opt, "cannot copy volume");
+        }
+        dig_tree(ex.content, ex.nest_depth);
+        rep->volumes++;
+        rep->files += ex.files;
+        rep->directories += ex.directories;
+        rep->links += ex.links_n;
+        rep->skipped += ex.skipped;
+        free_links(&ex);
+    }
+    free(line);
+    free(buf);
+    fclose(fp);
+    return 0;
+}
+
+struct nest_job {
+    char path[FM_PATH_MAX];
+    int depth;
+    int kind;
+    struct nest_job *next;
+};
+
+static const fm_mount_opts *g_opt;
+static const char *g_sig;
+static pthread_mutex_t qmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t work_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t drain_cv = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t ask_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t name_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct nest_job *qhead;
+static struct nest_job *qtail;
+static int inflight;
+static int pool_stop;
+static int pool_inline;
+static int export_level;
+static int opened_n;
+static pthread_t *workers;
+static int nworkers;
+
+static int worker_count(void)
+{
+    long n;
+
+    if (g_opt && g_opt->jobs_set && g_opt->jobs > 0)
+        return g_opt->jobs;
+    n = sysconf(_SC_NPROCESSORS_ONLN);
+    /* Decompression is CPU-bound, so one worker per core is enough.
+       The thread walking the volume is separate: above two cores, leave
+       one core for that walk. Cap the pool so a large machine does not
+       start a qemu-nbd for every core at once. --jobs replaces this. */
+    if (n < 1)
+        n = 1;
+    if (n > 32)
+        n = 32;
+    if (n <= 2)
+        return (int)n;
+    return (int)(n - 1);
+}
+
+static void say(const char *line)
+{
+    pthread_once(&print_once, init_print_mu);
+    pthread_mutex_lock(&print_mu);
+    if (g_opt && g_opt->on_info && line)
+        g_opt->on_info(line, g_opt->info_ctx);
+    pthread_mutex_unlock(&print_mu);
+}
+
+static void locked_info(const char *line, void *ctx)
+{
+    (void)ctx;
+    say(line);
+}
+
+static int locked_secret(const char *prompt, char *buf, size_t len, void *ctx)
+{
+    int rc;
+    (void)ctx;
+    if (!g_opt || !g_opt->ask_secret)
+        return 1;
+    pthread_mutex_lock(&ask_mu);
+    rc = g_opt->ask_secret(prompt, buf, len, g_opt->ask_ctx);
+    pthread_mutex_unlock(&ask_mu);
+    return rc;
+}
+
+static int claim_content_dir(const char *file, char *out, size_t outlen)
+{
+    int n;
+
+    pthread_mutex_lock(&name_mu);
+    if (snprintf(out, outlen, "%s.content", file) >= (int)outlen) {
+        pthread_mutex_unlock(&name_mu);
+        return -1;
+    }
+    if (mkdir(out, 0755) == 0) {
+        own_path(out, 1, 0);
+        pthread_mutex_unlock(&name_mu);
+        return 0;
+    }
+    if (errno != EEXIST) {
+        pthread_mutex_unlock(&name_mu);
+        return -1;
+    }
+    for (n = 1; n < 100000; n++) {
+        if (snprintf(out, outlen, "%s.content%d", file, n) >= (int)outlen) {
+            pthread_mutex_unlock(&name_mu);
+            return -1;
+        }
+        if (mkdir(out, 0755) == 0) {
+            own_path(out, 1, 0);
+            pthread_mutex_unlock(&name_mu);
+            return 0;
+        }
+        if (errno != EEXIST) {
+            pthread_mutex_unlock(&name_mu);
+            return -1;
+        }
+    }
+    pthread_mutex_unlock(&name_mu);
+    return -1;
+}
+
+static void dig_tree(const char *dir, int depth);
+
+static void run_job(struct nest_job *job)
+{
+    char dir[FM_PATH_MAX];
+    char err[FM_ERR_MAX];
+    char msg[FM_PATH_MAX + 64];
+    const char *base;
+
+    if (!job || job->depth <= 0)
+        return;
+    base = strrchr(job->path, '/');
+    base = base ? base + 1 : job->path;
+    if (claim_content_dir(job->path, dir, sizeof dir) != 0) {
+        snprintf(msg, sizeof msg, "cannot create a directory beside %s", base);
+        say(msg);
+        return;
+    }
+    if (job->kind == 2) {
+        fm_mount_opts child;
+        fm_export_report ignored;
+        memset(&child, 0, sizeof child);
+        if (g_opt)
+            child = *g_opt;
+        child.force_type = NULL;
+        child.regions = NULL;
+        child.nregions = 0;
+        child.only_parts = NULL;
+        child.only_count = 0;
+        child.nest_depth = job->depth - 1;
+        child.nest_depth_set = 1;
+        child.no_fuse = 1;
+        child.on_info = locked_info;
+        child.ask_secret = g_opt && g_opt->ask_secret ? locked_secret : NULL;
+        snprintf(msg, sizeof msg, "analyzing disk %s", base);
+        say(msg);
+        err[0] = '\0';
+        pthread_once(&print_once, init_print_mu);
+        pthread_mutex_lock(&disk_mu);
+        if (fm_export(job->path, dir, &child, g_sig, NULL, NULL, &ignored, err, sizeof err) != 0) {
+            pthread_mutex_unlock(&disk_mu);
+            if (fm_dir_empty(dir) == 1)
+                fm_rm_tree(dir);
+            snprintf(msg, sizeof msg, "cannot analyze %s%s%s", base, err[0] ? ": " : "", err);
+            say(msg);
+            return;
+        }
+        pthread_mutex_unlock(&disk_mu);
+        __atomic_add_fetch(&opened_n, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    snprintf(msg, sizeof msg, "opening archive %s", base);
+    say(msg);
+    err[0] = '\0';
+    {
+        fm_mount_opts use;
+        memset(&use, 0, sizeof use);
+        if (g_opt)
+            use = *g_opt;
+        use.on_info = locked_info;
+        use.ask_secret = g_opt && g_opt->ask_secret ? locked_secret : NULL;
+        if (fm_extract_layer(job->path, dir, &use, err, sizeof err) != 0) {
+            fm_rm_tree(dir);
+            snprintf(msg, sizeof msg, "cannot open %s%s%s", base, err[0] ? ": " : "", err);
+            say(msg);
+            return;
+        }
+    }
+    __atomic_add_fetch(&opened_n, 1, __ATOMIC_RELAXED);
+    dig_tree(dir, job->depth - 1);
+}
+
+static void *worker_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        struct nest_job *job;
+        pthread_mutex_lock(&qmu);
+        while (!qhead && !pool_stop)
+            pthread_cond_wait(&work_cv, &qmu);
+        if (!qhead) {
+            pthread_mutex_unlock(&qmu);
+            break;
+        }
+        job = qhead;
+        qhead = job->next;
+        if (!qhead)
+            qtail = NULL;
+        inflight++;
+        pthread_mutex_unlock(&qmu);
+        run_job(job);
+        free(job);
+        pthread_mutex_lock(&qmu);
+        inflight--;
+        if (!qhead && inflight == 0)
+            pthread_cond_broadcast(&drain_cv);
+        pthread_mutex_unlock(&qmu);
+    }
+    return NULL;
+}
+
+static void ensure_pool_locked(void)
+{
+    int i;
+    int n;
+    char msg[64];
+
+    if (workers || pool_inline || export_level == 0)
+        return;
+    n = worker_count();
+    workers = calloc((size_t)n, sizeof *workers);
+    if (!workers) {
+        pool_inline = 1;
+        return;
+    }
+    nworkers = 0;
+    for (i = 0; i < n; i++) {
+        if (pthread_create(&workers[i], NULL, worker_main, NULL) != 0)
+            break;
+        nworkers++;
+    }
+    if (nworkers == 0) {
+        free(workers);
+        workers = NULL;
+        pool_inline = 1;
+        return;
+    }
+    snprintf(msg, sizeof msg, "using %d threads", nworkers);
+    say(msg);
+}
+
+static void enqueue(const char *path, int depth, int kind)
+{
+    struct nest_job *job;
+
+    if (!path || !path[0] || depth <= 0 || (kind != 1 && kind != 2))
+        return;
+    job = calloc(1, sizeof *job);
+    if (!job)
+        return;
+    snprintf(job->path, sizeof job->path, "%s", path);
+    job->depth = depth;
+    job->kind = kind;
+    pthread_mutex_lock(&qmu);
+    ensure_pool_locked();
+    if (pool_inline || !workers) {
+        pthread_mutex_unlock(&qmu);
+        run_job(job);
+        free(job);
+        return;
+    }
+    if (qtail)
+        qtail->next = job;
+    else
+        qhead = job;
+    qtail = job;
+    pthread_cond_signal(&work_cv);
+    pthread_mutex_unlock(&qmu);
+}
+
+static void consider_file(const char *path, int depth)
+{
+    int kind;
+    if (!path || depth <= 0)
+        return;
+    kind = fm_container_kind(path);
+    if (kind == 1 || kind == 2)
+        enqueue(path, depth, kind);
+}
+
+static int opened_content_dir(const char *parent, const char *name)
+{
+    const char *mark = strstr(name, ".content");
+    char file[FM_PATH_MAX];
+    struct stat st;
+    size_t stem;
+
+    while (mark) {
+        const char *rest = mark + 8;
+        int suffix = 1;
+        if (*rest != '\0') {
+            while (*rest >= '0' && *rest <= '9')
+                rest++;
+            if (rest == mark + 8 || *rest != '\0')
+                suffix = 0;
+        }
+        if (suffix && mark != name)
+            break;
+        mark = strstr(mark + 1, ".content");
+    }
+    if (!mark)
+        return 0;
+    stem = (size_t)(mark - name);
+    if (stem + strlen(parent) + 2 >= sizeof file)
+        return 0;
+    memcpy(file, parent, strlen(parent));
+    file[strlen(parent)] = '/';
+    memcpy(file + strlen(parent) + 1, name, stem);
+    file[strlen(parent) + 1 + stem] = '\0';
+    return lstat(file, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void dig_tree(const char *dir, int depth)
+{
+    DIR *d;
+    struct dirent *de;
+    char **names = NULL;
+    int nnames = 0;
+    int cap = 0;
+    int i;
+
+    if (!dir || depth <= 0)
+        return;
+    d = opendir(dir);
+    if (!d)
+        return;
+    while ((de = readdir(d)) != NULL) {
+        char *copy;
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        if (nnames == cap) {
+            int next = cap ? cap * 2 : 16;
+            char **nv = realloc(names, (size_t)next * sizeof *nv);
+            if (!nv)
+                break;
+            names = nv;
+            cap = next;
+        }
+        copy = strdup(de->d_name);
+        if (!copy)
+            break;
+        names[nnames++] = copy;
+    }
+    closedir(d);
+    for (i = 0; i < nnames; i++) {
+        char path[FM_PATH_MAX];
+        struct stat st;
+        if (snprintf(path, sizeof path, "%s/%s", dir, names[i]) >= (int)sizeof path) {
+            free(names[i]);
+            continue;
+        }
+        if (lstat(path, &st) != 0 || S_ISLNK(st.st_mode)) {
+            free(names[i]);
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (!opened_content_dir(dir, names[i]))
+                dig_tree(path, depth);
+        } else if (S_ISREG(st.st_mode)) {
+            consider_file(path, depth);
+        }
+        free(names[i]);
+    }
+    free(names);
+}
+
+static void wait_drain(void)
+{
+    pthread_mutex_lock(&qmu);
+    while (qhead || inflight > 0)
+        pthread_cond_wait(&drain_cv, &qmu);
+    pthread_mutex_unlock(&qmu);
+}
+
+static void stop_pool(void)
+{
+    int i;
+
+    if (!workers)
+        return;
+    pthread_mutex_lock(&qmu);
+    pool_stop = 1;
+    pthread_cond_broadcast(&work_cv);
+    pthread_mutex_unlock(&qmu);
+    for (i = 0; i < nworkers; i++)
+        pthread_join(workers[i], NULL);
+    free(workers);
+    workers = NULL;
+    nworkers = 0;
+    pool_stop = 0;
+    pool_inline = 0;
+}
+
+static int begin_export(const fm_mount_opts *opt, const char *sigfile)
+{
+    int top;
+
+    pthread_once(&print_once, init_print_mu);
+    pthread_mutex_lock(&qmu);
+    top = export_level == 0;
+    export_level++;
+    pthread_mutex_unlock(&qmu);
+    if (top) {
+        g_opt = opt;
+        g_sig = sigfile;
+        opened_n = 0;
+    }
+    return top;
+}
+
+static void end_export(int top, const char *dest, int grant, fm_export_report *rep)
+{
+    if (top) {
+        wait_drain();
+        stop_pool();
+        if (grant && dest && dest[0])
+            grant_tree(dest);
+        if (rep)
+            rep->containers = opened_n;
+        g_opt = NULL;
+        g_sig = NULL;
+    }
+    pthread_mutex_lock(&qmu);
+    if (export_level > 0)
+        export_level--;
+    pthread_mutex_unlock(&qmu);
+}
+
+int fm_export(const char *source, const char *dest, const fm_mount_opts *opt, const char *sigfile,
+              fm_carve_progress_fn on_progress, void *progress_ctx, fm_export_report *rep, char *err, size_t errlen)
+{
+    fm_mount_opts local;
+    fm_mount_opts fallback;
+    fm_mount_report mrep;
+    fm_carve_report crep;
+    char stage[] = "/tmp/fm-export-XXXXXX";
+    char content[FM_PATH_MAX];
+    char meta[FM_PATH_MAX];
+    struct stat st;
+    int created = 0;
+    int top = 0;
+    int grant = 0;
+    int i;
+    int rc = -1;
+
+    if (rep)
+        memset(rep, 0, sizeof *rep);
+    if (!source || !source[0] || !dest || !dest[0]) {
+        snprintf(err, errlen, "missing image or destination");
+        return -1;
+    }
+    if (!opt) {
+        memset(&fallback, 0, sizeof fallback);
+        fallback.try_lvm = 1;
+        fallback.try_luks = 1;
+        fallback.try_bitlocker = 1;
+        fallback.try_raid = 1;
+        fallback.try_ldm = 1;
+        opt = &fallback;
+    }
+    top = begin_export(opt, sigfile);
+    if (stat(dest, &st) != 0) {
+        if (make_export_dir(dest) != 0) {
+            snprintf(err, errlen, "cannot create %s: %s", dest, strerror(errno));
+            goto out;
+        }
+        created = 1;
+    } else if (!S_ISDIR(st.st_mode)) {
+        snprintf(err, errlen, "%s is not a directory", dest);
+        goto out;
+    } else if (fm_dir_empty(dest) != 1) {
+        snprintf(err, errlen, "%s is not empty", dest);
+        goto out;
+    } else {
+        own_path(dest, 1, 0);
+    }
+    if (!mkdtemp(stage)) {
+        snprintf(err, errlen, "cannot create a work directory: %s", strerror(errno));
+        if (created)
+            rmdir(dest);
+        goto out;
+    }
+    local = *opt;
+    local.no_fuse = 1;
+    local.on_info = locked_info;
+    if (opt->ask_secret)
+        local.ask_secret = locked_secret;
+    err[0] = '\0';
+    if (fm_mount(source, stage, &local, &mrep, err, errlen) != 0) {
+        rmdir(stage);
+        if (created)
+            rmdir(dest);
+        goto out;
+    }
+    grant = 1;
+    for (i = 0; i < mrep.nitems; i++) {
+        char msg[FM_ERR_MAX];
+        if (mrep.items[i].mounted)
+            continue;
+        snprintf(msg, sizeof msg, "skipped %s %s %s", mrep.items[i].name[0] ? mrep.items[i].name : "-",
+                 mrep.items[i].fs, mrep.items[i].detail);
+        note(opt, msg);
+    }
+    rc = copy_volumes(stage, dest, opt, rep ? rep : &(fm_export_report){0}, err, errlen);
+    if (fm_umount(stage, 0, err, errlen) != 0 && rc == 0) {
+        rmdir(stage);
+        rc = -1;
+        goto out;
+    }
+    rmdir(stage);
+    if (rc != 0)
+        goto out;
+    if (snprintf(content, sizeof content, "%s/content-carved", dest) >= (int)sizeof content ||
+        snprintf(meta, sizeof meta, "%s/meta-carved", dest) >= (int)sizeof meta) {
+        snprintf(err, errlen, "destination path is too long");
+        rc = -1;
+        goto out;
+    }
+    memset(&crep, 0, sizeof crep);
+    err[0] = '\0';
+    {
+        char msg[FM_PATH_MAX + 64];
+        snprintf(msg, sizeof msg, "carving %s into %s", source, content);
+        note(opt, msg);
+    }
+    if (fm_carve(source, content, sigfile, NULL, on_progress, progress_ctx, &crep, opt, err, errlen) != 0) {
+        rc = -1;
+        goto out;
+    }
+    if (publish_carved(content, meta, opt->max_hash_set ? opt->max_hash : (1024ull * 1024ull * 1024ull), crep.version,
+                       err, errlen) != 0) {
+        rc = -1;
+        goto out;
+    }
+    if (rep) {
+        rep->carved_files = crep.files;
+        snprintf(rep->carve_version, sizeof rep->carve_version, "%s", crep.version);
+    }
+    rc = 0;
+out:
+    end_export(top, dest, grant, rep);
+    return rc;
+}
+
+static void write_export_info(const char *dest, const char *source, const fm_mount_opts *opt, const fm_mount_report *rep)
+{
+    fm_probe_info *probe;
+    fm_mount_report one;
+    char md5[33];
+    char err[FM_ERR_MAX];
+    char path[FM_PATH_MAX];
+    FILE *fp;
+    int i;
+
+    probe = calloc(1, sizeof *probe);
+    if (!probe)
+        return;
+    err[0] = '\0';
+    if (fm_ewf_media_md5(source, md5, err, sizeof err) != 0) {
+        free(probe);
+        return;
+    }
+    if (fm_probe(source, opt, probe, err, sizeof err) != 0) {
+        note(opt, err[0] ? err : "cannot describe image");
+        free(probe);
+        return;
+    }
+    memset(&one, 0, sizeof one);
+    if (rep) {
+        snprintf(one.format, sizeof one.format, "%s", rep->format);
+        one.size = rep->size;
+        snprintf(one.loop_summary, sizeof one.loop_summary, "%s", rep->loop_summary);
+        for (i = 0; i < rep->nitems; i++) {
+            const char *name = rep->items[i].name;
+            size_t n = strlen(md5);
+            int keep = name && name[0] &&
+                       (strncmp(name, "span_", 5) == 0 || (strncmp(name, md5, n) == 0 && name[n] == '_'));
+            if (!keep || one.nitems >= FM_PART_MAX)
+                continue;
+            one.items[one.nitems++] = rep->items[i];
+        }
+    }
+    if (snprintf(path, sizeof path, "%s/%s_info.txt", dest, md5) >= (int)sizeof path) {
+        note(opt, "destination path is too long");
+        free(probe);
+        return;
+    }
+    fp = fopen(path, "w");
+    if (!fp) {
+        note(opt, "cannot write info text");
+        free(probe);
+        return;
+    }
+    fm_write_info_text(fp, probe, dest, opt, &one);
+    if (fclose(fp) != 0)
+        note(opt, "cannot write info text");
+    else
+        own_path(path, 0, 0);
+    memcpy(strrchr(path, '.'), ".json", 6);
+    fp = fopen(path, "w");
+    if (!fp) {
+        note(opt, "cannot write info JSON");
+        free(probe);
+        return;
+    }
+    fm_write_info_json(fp, probe, dest, opt, &one);
+    if (fclose(fp) != 0)
+        note(opt, "cannot write info JSON");
+    else
+        own_path(path, 0, 0);
+    free(probe);
+}
+
+int fm_export_images(const char **sources, int nsources, const char *dest, const fm_mount_opts *opt,
+                     const char *sigfile, fm_carve_progress_fn on_progress, void *progress_ctx, fm_export_report *rep,
+                     char *err, size_t errlen)
+{
+    fm_mount_opts local;
+    fm_mount_opts fallback;
+    fm_mount_report mrep;
+    char stage[] = "/tmp/fm-export-XXXXXX";
+    struct stat st;
+    int created = 0;
+    int top = 0;
+    int grant = 0;
+    int i;
+    int rc = -1;
+    int carve_fail = 0;
+
+    if (rep)
+        memset(rep, 0, sizeof *rep);
+    if (!sources || nsources < 1 || !dest || !dest[0]) {
+        snprintf(err, errlen, "missing image or destination");
+        return -1;
+    }
+    if (!opt) {
+        memset(&fallback, 0, sizeof fallback);
+        fallback.try_lvm = 1;
+        fallback.try_luks = 1;
+        fallback.try_bitlocker = 1;
+        fallback.try_raid = 1;
+        fallback.try_ldm = 1;
+        opt = &fallback;
+    }
+    top = begin_export(opt, sigfile);
+    if (stat(dest, &st) != 0) {
+        if (make_export_dir(dest) != 0) {
+            snprintf(err, errlen, "cannot create %s: %s", dest, strerror(errno));
+            goto out;
+        }
+        created = 1;
+    } else if (!S_ISDIR(st.st_mode)) {
+        snprintf(err, errlen, "%s is not a directory", dest);
+        goto out;
+    } else if (fm_dir_empty(dest) != 1) {
+        snprintf(err, errlen, "%s is not empty", dest);
+        goto out;
+    } else {
+        own_path(dest, 1, 0);
+    }
+    if (!mkdtemp(stage)) {
+        snprintf(err, errlen, "cannot create a work directory: %s", strerror(errno));
+        if (created)
+            rmdir(dest);
+        goto out;
+    }
+    local = *opt;
+    local.no_fuse = 1;
+    local.on_info = locked_info;
+    if (opt->ask_secret)
+        local.ask_secret = locked_secret;
+    err[0] = '\0';
+    if (fm_mount_images(sources, nsources, stage, &local, &mrep, err, errlen) != 0) {
+        rmdir(stage);
+        if (created)
+            rmdir(dest);
+        goto out;
+    }
+    grant = 1;
+    for (i = 0; i < mrep.nitems; i++) {
+        char msg[FM_ERR_MAX];
+        if (mrep.items[i].mounted)
+            continue;
+        snprintf(msg, sizeof msg, "skipped %s %s %s", mrep.items[i].name[0] ? mrep.items[i].name : "-",
+                 mrep.items[i].fs, mrep.items[i].detail);
+        note(opt, msg);
+    }
+    rc = copy_volumes(stage, dest, opt, rep ? rep : &(fm_export_report){0}, err, errlen);
+    for (i = 0; i < nsources; i++)
+        write_export_info(dest, sources[i], opt, &mrep);
+    if (fm_umount(stage, 0, err, errlen) != 0 && rc == 0) {
+        rmdir(stage);
+        rc = -1;
+        goto out;
+    }
+    rmdir(stage);
+    if (rc != 0)
+        goto out;
+    for (i = 0; i < nsources; i++) {
+        fm_image *img;
+        fm_carve_report crep;
+        char md5[33];
+        char content[FM_PATH_MAX];
+        char meta[FM_PATH_MAX];
+        char one[FM_ERR_MAX];
+        img = fm_image_open(sources[i], NULL, one, sizeof one);
+        if (!img || fm_image_ewf_md5(img, md5) != 0) {
+            if (img)
+                fm_image_close(img);
+            snprintf(one, sizeof one, "cannot read the MD5 of %s", sources[i]);
+            note(opt, one);
+            carve_fail = 1;
+            continue;
+        }
+        fm_image_close(img);
+        if (snprintf(content, sizeof content, "%s/%s_content_carved", dest, md5) >= (int)sizeof content ||
+            snprintf(meta, sizeof meta, "%s/%s_meta_carved", dest, md5) >= (int)sizeof meta) {
+            note(opt, "destination path is too long");
+            carve_fail = 1;
+            continue;
+        }
+        memset(&crep, 0, sizeof crep);
+        one[0] = '\0';
+        snprintf(one, sizeof one, "carving %s into %s", sources[i], content);
+        note(opt, one);
+        one[0] = '\0';
+        if (fm_carve(sources[i], content, sigfile, NULL, on_progress, progress_ctx, &crep, opt, one, sizeof one) != 0) {
+            note(opt, one[0] ? one : "cannot carve image");
+            carve_fail = 1;
+            continue;
+        }
+        if (publish_carved(content, meta, opt->max_hash_set ? opt->max_hash : (1024ull * 1024ull * 1024ull),
+                           crep.version, one, sizeof one) != 0)
+            note(opt, one[0] ? one : "cannot write carved metadata");
+        if (rep) {
+            rep->carved_files += crep.files;
+            if (!rep->carve_version[0])
+                snprintf(rep->carve_version, sizeof rep->carve_version, "%s", crep.version);
+        }
+    }
+    rc = carve_fail ? -1 : 0;
+out:
+    end_export(top, dest, grant, rep);
+    return rc;
+}

@@ -1,0 +1,23 @@
+{
+  "application": "EWFImager 1.0.0_2026-11-21",
+  "host": "thinker (Linux 7.3.6-3-cachyos x86_64)",
+  "examiner_user": "neo",
+  "case_number": "test",
+  "evidence_number": "ev01",
+  "description": "Stick01",
+  "examiner_name": "NEO",
+  "notes": "Test image",
+  "source": "/dev/sda",
+  "media_type": "fixed",
+  "media_flags": "physical",
+  "target": "/home/neo/Public/FallbackMounter/test/ev01_Stick01_backup/ev01_Stick01*",
+  "source_size": "960.0MiB/1.01GB",
+  "type": "block device",
+  "acquisition": "EWFImager 1.0.0_2026-11-21 / mkewf",
+  "acquire_md5": "fb37969b57012132bca73b4dd29ebeba",
+  "acquire_sha256": "7085a6973313fd4af0edad8f493ecfd0fb5d017ad70943cd46c4b9511ba02e5d",
+  "verification": "SUCCESS",
+  "chckewf_stored_md5": "fb37969b57012132bca73b4dd29ebeba",
+  "chckewf_calculated_md5": "fb37969b57012132bca73b4dd29ebeba",
+  "chckewf_calculated_sha256": "7085a6973313fd4af0edad8f493ecfd0fb5d017ad70943cd46c4b9511ba02e5d"
+}

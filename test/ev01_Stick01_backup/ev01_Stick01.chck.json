@@ -1,0 +1,10 @@
+{
+  "application": "chckewf",
+  "version": "1.0.0_2026-12-01",
+  "image": "/home/neo/Public/FallbackMounter/test/ev01_Stick01_backup/ev01_Stick01.E01",
+  "integrity": "ok",
+  "md5_hashes_match": "yes",
+  "MD5": "fb37969b57012132bca73b4dd29ebeba",
+  "MD5_stored": "fb37969b57012132bca73b4dd29ebeba",
+  "SHA-256": "7085a6973313fd4af0edad8f493ecfd0fb5d017ad70943cd46c4b9511ba02e5d"
+}

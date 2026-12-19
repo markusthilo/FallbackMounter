@@ -1,0 +1,9 @@
+chckewf 1.0.0_2026-12-01
+
+Image: /home/neo/Public/FallbackMounter/test/ev01_Stick01_backup/ev01_Stick01.E01
+Integrity: ok
+MD5 hashes match: yes
+
+MD5 stored:   fb37969b57012132bca73b4dd29ebeba
+MD5 computed: fb37969b57012132bca73b4dd29ebeba
+SHA-256:      7085a6973313fd4af0edad8f493ecfd0fb5d017ad70943cd46c4b9511ba02e5d

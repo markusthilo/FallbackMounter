@@ -1,0 +1,14 @@
+{
+  "volume": "carved",
+  "name": "000002_2607e85.dm3",
+  "size": 33554432,
+  "offset": 39878277,
+  "length": 33554432,
+  "how": "footer",
+  "puid": "fmt/1131",
+  "format": "Gatan Digital Micrograph File Format (DM3)",
+  "pronom": "125",
+  "hash_limit": 1073741824,
+  "md5": "6bfb2b36b12d43222bf70de20034b9a3",
+  "sha1": "9be6b6da2616c62e6b42206d8060667cb4e1388a"
+}

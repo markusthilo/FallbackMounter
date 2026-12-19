@@ -1,0 +1,9 @@
+chckewf 1.0.0_2026-12-01
+
+Image: /home/neo/Public/FallbackMounter/test/part_partition_backup/part_partition.E01
+Integrity: ok
+MD5 hashes match: yes
+
+MD5 stored:   26c83683a7496d17dae30ea465947805
+MD5 computed: 26c83683a7496d17dae30ea465947805
+SHA-256:      8dd1d4a3485360cdffd93152f7a95596dacd7a036f632ec1af69a7cee3fd92eb

@@ -1,0 +1,63 @@
+# Maintainer: Markus Thilo <markus.thilo@proton.me>
+# AUR package: fallbackmounter-git
+# Publish when ready: ./packaging/arch/push-aur.sh
+# Dry run: ./packaging/arch/push-aur.sh --dry-run
+
+pkgname=fallbackmounter-git
+pkgver=0.1.0.r1.g5ed1200
+pkgrel=1
+pkgdesc='Read-only mounter for raw disks, block devices, and forensic images'
+arch=('x86_64')
+url='https://github.com/markusthilo/FallbackMounter'
+license=('GPL-2.0-or-later')
+depends=(
+	'fuse3'
+	'zlib'
+	'device-mapper'
+	'util-linux'
+	'e2fsprogs'
+	'ntfs-3g'
+	'qemu-img'
+	'cryptsetup'
+	'lvm2'
+	'mdadm'
+	'libldm'
+	'libarchive'
+	'bzip2'
+	'xz'
+	'zstd'
+	'lz4'
+)
+makedepends=('git' 'gcc' 'make' 'pkgconf' 'fuse3' 'zlib' 'e2fsprogs' 'ntfs-3g')
+optdepends=(
+	'dislocker: BitLocker (present when that repository is enabled)'
+	'afflib: AFF images through affuse (present when that repository is enabled)'
+	'apfs-fuse: APFS containers (build from https://github.com/sgan81/apfs-fuse if the package is not installed)'
+	'7zip: 7z archives and encrypted archives that bsdtar cannot open'
+	'unrar: encrypted rar archives that bsdtar cannot open'
+)
+provides=('fallbackmounter')
+conflicts=('fallbackmounter')
+source=("FallbackMounter::git+https://github.com/markusthilo/FallbackMounter.git")
+sha256sums=('SKIP')
+
+pkgver() {
+	cd FallbackMounter
+	local ver
+	ver=$(sed -n 's/^#define FM_VERSION "\([^"]*\)".*/\1/p' src/fm.h | head -n1)
+	ver=${ver//_/.}
+	ver=${ver//-/.}
+	printf '%s.r%s.g%s' "$ver" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+	cd FallbackMounter
+	./make-bin.sh
+}
+
+package() {
+	cd FallbackMounter
+	DESTDIR="$pkgdir" PREFIX=/usr ./install-linux.sh
+	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+	install -Dm644 DISCLAIMER "$pkgdir/usr/share/licenses/$pkgname/DISCLAIMER"
+}
