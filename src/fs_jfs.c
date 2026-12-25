@@ -50,11 +50,6 @@ static int pread_full(int fd, void *buf, size_t n, off_t off)
     return 0;
 }
 
-static int read_blk(const jfs_fs *j, uint64_t blk, void *buf)
-{
-    return pread_full(j->fd, buf, j->bsize, (off_t)blk * j->bsize);
-}
-
 static uint64_t pxd_addr(const uint8_t *p)
 {
     return ((uint64_t)p[3] << 32) | fm_le32(p + 4);
@@ -111,10 +106,10 @@ static int read_inode(const jfs_fs *j, uint32_t ino, uint8_t *buf)
     uint64_t blk;
     if (map_xt(j->map_ino + 240, (uint64_t)iag + 1, &page) != 0)
         return -1;
-    iagb = malloc(j->bsize);
+    iagb = malloc(j->bsize < 4096 ? 4096 : j->bsize);
     if (!iagb)
         return -1;
-    if (read_blk(j, page, iagb) != 0) {
+    if (pread_full(j->fd, iagb, j->bsize < 4096 ? 4096 : j->bsize, (off_t)page * j->bsize) != 0) {
         free(iagb);
         return -1;
     }
@@ -142,24 +137,86 @@ static void utf16_name(const uint8_t *p, unsigned nchars, char *out, size_t outl
     out[o] = '\0';
 }
 
-static int dir_find(const uint8_t *ino, const char *name, uint32_t *child)
+#define JFS_BT_LEAF 0x02u
+#define JFS_BT_INTERNAL 0x04u
+
+static int dir_slot_name(const uint8_t *e, char *ent, size_t entlen, uint32_t *child)
 {
-    unsigned slot;
-    if (!S_ISDIR(fm_le16(ino + 52)))
+    unsigned nlen = e[5];
+    if (nlen == 0 || nlen > 11)
         return -1;
-    for (slot = 0; slot < 8; slot++) {
-        const uint8_t *e = ino + 240 + 16 + slot * 32;
-        unsigned nlen = e[5];
+    utf16_name(e + 6, nlen, ent, entlen);
+    if (child)
+        *child = fm_le32(e);
+    return ent[0] ? 0 : -1;
+}
+
+static int dir_walk_page(const jfs_fs *j, const uint8_t *page, uint32_t pagesz, int root, const char *want,
+                         uint32_t *child, int (*cb)(void *, const char *), void *user, int depth)
+{
+    uint8_t flag = page[0];
+    unsigned next = page[1];
+    unsigned slot;
+    unsigned maxslot;
+    uint32_t hdr = root ? 16u : 32u;
+    if (depth > 16 || pagesz < hdr + 32)
+        return want ? -1 : 0;
+    maxslot = (pagesz - hdr) / 32u;
+    if (next < maxslot)
+        maxslot = next;
+    if (flag & JFS_BT_INTERNAL) {
+        for (slot = 0; slot < maxslot; slot++) {
+            const uint8_t *e = page + hdr + slot * 32;
+            uint64_t addr = pxd_addr(e);
+            uint32_t len = pxd_len(e);
+            uint8_t *childpg;
+            uint32_t bytes;
+            int rc;
+            if (addr == 0 || len == 0)
+                continue;
+            bytes = len * j->bsize;
+            if (bytes < 512 || bytes > 65536)
+                continue;
+            childpg = malloc(bytes);
+            if (!childpg)
+                return -1;
+            if (pread_full(j->fd, childpg, bytes, (off_t)addr * j->bsize) != 0) {
+                free(childpg);
+                continue;
+            }
+            rc = dir_walk_page(j, childpg, bytes, 0, want, child, cb, user, depth + 1);
+            free(childpg);
+            if (want && rc == 0)
+                return 0;
+            if (!want && rc != 0)
+                return rc;
+        }
+        return want ? -1 : 0;
+    }
+    for (slot = 0; slot < maxslot; slot++) {
+        const uint8_t *e = page + hdr + slot * 32;
         char ent[JFS_NAME];
-        if (nlen == 0 || nlen > 11)
+        uint32_t ino = 0;
+        if (dir_slot_name(e, ent, sizeof ent, &ino) != 0)
             continue;
-        utf16_name(e + 6, nlen, ent, sizeof ent);
-        if (strcmp(ent, name) == 0) {
-            *child = fm_le32(e);
-            return *child ? 0 : -1;
+        if (want) {
+            if (strcmp(ent, want) == 0) {
+                if (child)
+                    *child = ino;
+                return ino ? 0 : -1;
+            }
+        } else if (strcmp(ent, ".") != 0 && strcmp(ent, "..") != 0 && cb && cb(user, ent) != 0) {
+            return 0;
         }
     }
-    return -1;
+    return want ? -1 : 0;
+}
+
+static int dir_find(const jfs_fs *j, const uint8_t *ino, const char *name, uint32_t *child)
+{
+    if (!S_ISDIR(fm_le16(ino + 52)))
+        return -1;
+    return dir_walk_page(j, ino + 240, 256, 1, name, child, NULL, NULL, 0);
 }
 
 static int lookup(const jfs_fs *j, const char *path, uint8_t *ino, uint32_t *nr)
@@ -184,7 +241,7 @@ static int lookup(const jfs_fs *j, const char *path, uint8_t *ino, uint32_t *nr)
             p++;
         if (!n)
             continue;
-        if (dir_find(ino, name, &child) != 0 || read_inode(j, child, ino) != 0)
+        if (dir_find(j, ino, name, &child) != 0 || read_inode(j, child, ino) != 0)
             return -1;
         cur = child;
     }
@@ -261,24 +318,11 @@ static int jfs_getattr(void *priv, const char *path, struct stat *st)
 static int jfs_readdir(void *priv, const char *path, int (*cb)(void *, const char *), void *user)
 {
     uint8_t ino[512];
-    unsigned slot;
     if (lookup(priv, path, ino, NULL) != 0)
         return -ENOENT;
     if (!S_ISDIR(fm_le16(ino + 52)))
         return -ENOTDIR;
-    for (slot = 0; slot < 8; slot++) {
-        const uint8_t *e = ino + 240 + 16 + slot * 32;
-        unsigned nlen = e[5];
-        char ent[JFS_NAME];
-        if (nlen == 0 || nlen > 11)
-            continue;
-        utf16_name(e + 6, nlen, ent, sizeof ent);
-        if (!ent[0])
-            continue;
-        if (cb(user, ent) != 0)
-            return 0;
-    }
-    return 0;
+    return dir_walk_page(priv, ino + 240, 256, 1, NULL, NULL, cb, user, 0);
 }
 
 static int jfs_readlink(void *priv, const char *path, char *buf, size_t buflen)

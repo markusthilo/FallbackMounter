@@ -23,9 +23,12 @@
 #define FM_MAX_VG 8
 #define FM_MAX_HELPER 16
 #define FM_MAX_VSS 12
+#define FM_MAX_RAID 8
 #define FM_MAX_MD 8
 #define FM_MAX_MD_MEM 32
+#define FM_MAX_LVM 32
 #define FM_MAX_LDM 16
+#define FM_MAX_PUB 160
 
 typedef struct fm_state {
     char id[32];
@@ -59,6 +62,10 @@ typedef struct fm_state {
     int ndms;
     char mounts[FM_MAX_MOUNT][FM_PATH_MAX];
     int nmounts;
+    char pubs[FM_MAX_PUB][FM_PATH_MAX];
+    int npubs;
+    int pub_bare;
+    int nimages;
     char crypts[FM_MAX_CRYPT][80];
     int ncrypts;
     char vgs[FM_MAX_VG][128];
@@ -70,6 +77,9 @@ typedef struct fm_state {
     char vss_devs[FM_MAX_VSS][64];
     pid_t vss_pids[FM_MAX_VSS];
     int nvss;
+    char raid_devs[FM_MAX_RAID][64];
+    pid_t raid_pids[FM_MAX_RAID];
+    int nraidnbd;
     char mds[FM_MAX_MD][80];
     int nmds;
     char ldms[FM_MAX_LDM][80];
@@ -80,6 +90,13 @@ struct fm_raid_mem {
     char dev[80];
     int partno;
     char name[80];
+    char md5[33];
+};
+
+struct fm_lvm_mem {
+    char dev[80];
+    int partno;
+    int depth;
     char md5[33];
 };
 
@@ -118,6 +135,8 @@ typedef struct fm_job {
     char raw_path[FM_PATH_MAX];
     struct fm_raid_mem raid[FM_MAX_MD_MEM];
     int nraid;
+    struct fm_lvm_mem lvm[FM_MAX_LVM];
+    int nlvm;
     char force_type[32];
     int want_ldm;
     int ldm_partno;
@@ -223,6 +242,10 @@ static int state_save(const fm_state *st)
         fprintf(f, "dm=%s\n", st->dms[i]);
     for (i = 0; i < st->nmounts; i++)
         fprintf(f, "mount=%s\n", st->mounts[i]);
+    for (i = 0; i < st->npubs; i++)
+        fprintf(f, "pub=%s\n", st->pubs[i]);
+    fprintf(f, "pub_bare=%d\n", st->pub_bare);
+    fprintf(f, "nimages=%d\n", st->nimages);
     for (i = 0; i < st->ncrypts; i++)
         fprintf(f, "crypt=%s\n", st->crypts[i]);
     for (i = 0; i < st->nvgs; i++)
@@ -234,6 +257,10 @@ static int state_save(const fm_state *st)
     for (i = 0; i < st->nvss; i++) {
         fprintf(f, "vss_dev=%s\n", st->vss_devs[i]);
         fprintf(f, "vss_pid=%d\n", (int)st->vss_pids[i]);
+    }
+    for (i = 0; i < st->nraidnbd; i++) {
+        fprintf(f, "raid_dev=%s\n", st->raid_devs[i]);
+        fprintf(f, "raid_pid=%d\n", (int)st->raid_pids[i]);
     }
     for (i = 0; i < st->nmds; i++)
         fprintf(f, "md=%s\n", st->mds[i]);
@@ -342,6 +369,12 @@ static int state_load_file(const char *path, fm_state *st)
             }
         } else if (strcmp(key, "mount") == 0)
             remember(st->mounts, &st->nmounts, FM_MAX_MOUNT, val);
+        else if (strcmp(key, "pub") == 0)
+            remember(st->pubs, &st->npubs, FM_MAX_PUB, val);
+        else if (strcmp(key, "pub_bare") == 0)
+            st->pub_bare = atoi(val);
+        else if (strcmp(key, "nimages") == 0)
+            st->nimages = atoi(val);
         else if (strcmp(key, "helper") == 0)
             remember(st->helpers, &st->nhelpers, FM_MAX_HELPER, val);
         else if (strcmp(key, "crypt") == 0) {
@@ -366,6 +399,15 @@ static int state_load_file(const char *path, fm_state *st)
         } else if (strcmp(key, "vss_pid") == 0) {
             if (st->nvss > 0)
                 st->vss_pids[st->nvss - 1] = (pid_t)atoi(val);
+        } else if (strcmp(key, "raid_dev") == 0) {
+            if (st->nraidnbd < FM_MAX_RAID) {
+                snprintf(st->raid_devs[st->nraidnbd], sizeof st->raid_devs[0], "%s", val);
+                st->raid_pids[st->nraidnbd] = 0;
+                st->nraidnbd++;
+            }
+        } else if (strcmp(key, "raid_pid") == 0) {
+            if (st->nraidnbd > 0)
+                st->raid_pids[st->nraidnbd - 1] = (pid_t)atoi(val);
         } else if (strcmp(key, "md") == 0) {
             if (st->nmds < FM_MAX_MD) {
                 snprintf(st->mds[st->nmds], sizeof st->mds[0], "%s", val);
@@ -593,6 +635,93 @@ static int decode_open(const char *source, const char *workdir, const fm_mount_o
     return 0;
 }
 
+static int default_media_parent(const char *path)
+{
+    return path && strcmp(path, "/run/media") == 0;
+}
+
+static int mkdir_p_owned(const char *path, mode_t mode, uid_t uid, gid_t gid)
+{
+    char tmp[FM_PATH_MAX];
+    size_t len;
+    size_t i;
+
+    if (!path || !path[0] || strlen(path) >= sizeof tmp)
+        return -1;
+    snprintf(tmp, sizeof tmp, "%s", path);
+    len = strlen(tmp);
+    for (i = 1; i < len; i++) {
+        if (tmp[i] != '/')
+            continue;
+        tmp[i] = '\0';
+        if (access(tmp, F_OK) != 0) {
+            if (mkdir(tmp, mode) != 0 && errno != EEXIST)
+                return -1;
+            (void)chown(tmp, uid, gid);
+        }
+        tmp[i] = '/';
+    }
+    if (access(tmp, F_OK) != 0) {
+        if (mkdir(tmp, mode) != 0 && errno != EEXIST)
+            return -1;
+        (void)chown(tmp, uid, gid);
+    }
+    return 0;
+}
+
+static int resolve_mount_parent(const char *mountpoint, int no_fuse, char *resolved_mp, size_t outlen, int *created,
+                                char *err, size_t errlen)
+{
+    uid_t uid;
+    gid_t gid;
+
+    if (created)
+        *created = 0;
+    if (!no_fuse && (!mountpoint || !mountpoint[0])) {
+        if (fm_mkdir_p("/run/media", 0755) != 0) {
+            snprintf(err, errlen, "cannot create /run/media: %s", strerror(errno));
+            return -1;
+        }
+        snprintf(resolved_mp, outlen, "/run/media");
+        return 0;
+    }
+    if (!mountpoint || !mountpoint[0]) {
+        snprintf(err, errlen, "missing mount directory");
+        return -1;
+    }
+    fm_invoking_user(&uid, &gid);
+    if (!no_fuse && access(mountpoint, F_OK) != 0) {
+        if (mkdir_p_owned(mountpoint, 0755, uid, gid) != 0) {
+            snprintf(err, errlen, "cannot create %s: %s", mountpoint, strerror(errno));
+            return -1;
+        }
+        if (created)
+            *created = 1;
+    }
+    if (fm_resolve_create(mountpoint, resolved_mp, outlen) != 0) {
+        snprintf(err, errlen, "cannot resolve mount directory %s", mountpoint);
+        return -1;
+    }
+    return 0;
+}
+
+static int prepare_fuse_view(fm_state *st, int no_fuse, char *err, size_t errlen)
+{
+    if (no_fuse) {
+        snprintf(st->fuse_mount, sizeof st->fuse_mount, "%s", st->mountpoint);
+        return 0;
+    }
+    if (snprintf(st->fuse_mount, sizeof st->fuse_mount, "%s/view", st->dir) >= (int)sizeof st->fuse_mount) {
+        snprintf(err, errlen, "session path is too long");
+        return -1;
+    }
+    if (mkdir(st->fuse_mount, 0755) != 0 && errno != EEXIST) {
+        snprintf(err, errlen, "cannot create %s: %s", st->fuse_mount, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
 static int dangerous_mountpoint(const char *path)
 {
     static const char *blocked[] = {"/",   "/bin", "/boot", "/dev",  "/etc", "/lib",
@@ -704,6 +833,18 @@ static int write_mount_info(const fm_state *st, const fm_probe_info *probe, cons
     return write_one_info(path, probe, st->mountpoint, opt, &one, 1, st->file_gid, err, errlen);
 }
 
+static int info_leaf_name(const char *name)
+{
+    size_t n;
+    if (!name || !name[0])
+        return 0;
+    if (strcmp(name, "info.txt") == 0 || strcmp(name, "info.json") == 0)
+        return 1;
+    n = strlen(name);
+    return (n > 9 && strcmp(name + n - 9, "_info.txt") == 0) ||
+           (n > 10 && strcmp(name + n - 10, "_info.json") == 0);
+}
+
 static int volume_name_ok(const char *name)
 {
     size_t i;
@@ -758,7 +899,7 @@ static int volume_known(const char *path, const char *name)
 
 /* Publish a directory inside the FUSE mount.
    kind "fs" is read in this process from spec (a read-only device).
-   kind "dir" is a directory produced by another userspace mounter, such as apfs-fuse. */
+   kind "dir" is a directory produced by another userspace helper. */
 static int publish_volume(fm_state *st, const char *name, const char *kind, const char *fstype, const char *spec,
                           char *err, size_t errlen)
 {
@@ -786,77 +927,114 @@ static int publish_volume(fm_state *st, const char *name, const char *kind, cons
     return 0;
 }
 
-static void retract_volume(fm_state *st, const char *name)
+static const char *volume_leaf(const char *name)
+{
+    size_t i;
+    if (!name)
+        return "";
+    if (strlen(name) > 33 && name[32] == '_') {
+        for (i = 0; i < 32; i++) {
+            if (!isxdigit((unsigned char)name[i]))
+                return name;
+        }
+        return name + 33;
+    }
+    return name;
+}
+
+static int md5_of_name(const char *name, char out[33])
+{
+    size_t i;
+    if (!name || strlen(name) < 33 || name[32] != '_')
+        return -1;
+    for (i = 0; i < 32; i++) {
+        if (!isxdigit((unsigned char)name[i]))
+            return -1;
+        out[i] = (char)tolower((unsigned char)name[i]);
+    }
+    out[32] = '\0';
+    return 0;
+}
+
+static int stem_for_md5(const fm_state *st, const char *md5, char *out, size_t outlen)
 {
     char path[FM_PATH_MAX];
-    char tmp[FM_PATH_MAX];
-    char line[FM_PATH_MAX + 160];
-    FILE *in;
-    FILE *out;
-    snprintf(path, sizeof path, "%s/volumes", st->dir);
-    snprintf(tmp, sizeof tmp, "%s/volumes.tmp", st->dir);
-    in = fopen(path, "r");
-    if (!in)
-        return;
-    out = fopen(tmp, "w");
-    if (!out) {
-        fclose(in);
-        return;
-    }
-    while (fgets(line, sizeof line, in)) {
-        char field[96];
-        volume_name_of(line, field, sizeof field);
-        if (strcmp(field, name) == 0)
+    FILE *f;
+    char line[FM_PATH_MAX + 80];
+
+    if (snprintf(path, sizeof path, "%s/stems", st->dir) >= (int)sizeof path)
+        return -1;
+    f = fopen(path, "r");
+    if (!f)
+        return -1;
+    while (fgets(line, sizeof line, f)) {
+        char *tab = strchr(line, '\t');
+        if (!tab)
             continue;
-        fputs(line, out);
+        *tab = '\0';
+        if (md5 && md5[0] && strcmp(line, md5) != 0)
+            continue;
+        tab++;
+        tab[strcspn(tab, "\n")] = '\0';
+        snprintf(out, outlen, "%s", tab[0] ? tab : "image");
+        fclose(f);
+        return 0;
     }
-    fflush(out);
-    fsync(fileno(out));
-    fclose(out);
-    fclose(in);
-    if (rename(tmp, path) != 0)
-        unlink(tmp);
+    fclose(f);
+    return -1;
 }
 
-static int hidden_volume(const fm_state *st, const char *name, char *out, size_t outlen)
+static int write_stem(const fm_state *st, const char *md5, const char *source)
 {
-    if (!volume_name_ok(name))
+    char path[FM_PATH_MAX];
+    char stem[FM_NAME_MAX];
+    FILE *f;
+
+    fm_image_stem(source, stem, sizeof stem);
+    if (snprintf(path, sizeof path, "%s/stems", st->dir) >= (int)sizeof path)
         return -1;
-    if (snprintf(out, outlen, "%s/vols/%s", st->dir, name) >= (int)outlen)
+    f = fopen(path, "a");
+    if (!f)
         return -1;
+    fprintf(f, "%s\t%s\n", md5 && md5[0] ? md5 : "-", stem);
+    fclose(f);
     return 0;
 }
 
-/* The kernel filesystem is mounted here, outside the directory the user named. */
-static int create_hidden_volume(fm_state *st, const char *name, char *hidden, size_t hiddenlen, char *err,
-                                size_t errlen)
+static int public_join(const fm_state *st, const char *stem, const char *leaf, char *out, size_t outlen)
 {
-    char parent[FM_PATH_MAX];
-    if (hidden_volume(st, name, hidden, hiddenlen) != 0) {
-        snprintf(err, errlen, "invalid volume name");
-        return -1;
-    }
-    snprintf(parent, sizeof parent, "%s/vols", st->dir);
-    if (fm_mkdir_p(parent, 0700) != 0 || (mkdir(hidden, 0755) != 0 && errno != EEXIST)) {
-        snprintf(err, errlen, "cannot create volume directory: %s", strerror(errno));
-        return -1;
-    }
-    return 0;
+    (void)st;
+    return snprintf(out, outlen, "%s/%s%s", st->mountpoint, stem, leaf) < (int)outlen ? 0 : -1;
 }
 
-static void discard_volume(fm_state *st, const char *name, int mounted)
+static int public_path_for(const fm_state *st, const char *name, char *out, size_t outlen)
 {
-    char hidden[FM_PATH_MAX];
-    retract_volume(st, name);
-    if (hidden_volume(st, name, hidden, sizeof hidden) != 0)
-        return;
-    if (mounted)
-        fm_umount_path(hidden, 1, NULL, 0);
-    rmdir(hidden);
+    char md5[33];
+    char stem[FM_NAME_MAX];
+    const char *leaf = volume_leaf(name);
+
+    stem[0] = '\0';
+    if (name && strncmp(name, "span_", 5) == 0) {
+        stem_for_md5(st, NULL, stem, sizeof stem);
+        if (!stem[0])
+            fm_image_stem(st->source, stem, sizeof stem);
+        return public_join(st, stem, name + 5, out, outlen);
+    }
+    if (md5_of_name(name, md5) == 0)
+        stem_for_md5(st, md5, stem, sizeof stem);
+    if (!stem[0])
+        stem_for_md5(st, NULL, stem, sizeof stem);
+    if (!stem[0])
+        fm_image_stem(st->source, stem, sizeof stem);
+    return public_join(st, stem, leaf[0] ? leaf : name, out, outlen);
 }
 
 static void show_volume(const fm_state *st, const char *name, char *out, size_t outlen)
 {
+    if (st->fuse_mount[0] && strcmp(st->fuse_mount, st->mountpoint) != 0) {
+        if (public_path_for(st, name, out, outlen) == 0)
+            return;
+    }
     if (snprintf(out, outlen, "%s/%s", st->mountpoint, name) >= (int)outlen)
         snprintf(out, outlen, "%s", name);
 }
@@ -867,6 +1045,155 @@ static void announce_volume(const fm_job *job, const char *name, char *buf, size
         return;
     show_volume(job->st, name, buf, len);
     job_info(job, buf);
+}
+
+static int dir_ready(void *ctx)
+{
+    struct stat st;
+    return stat(ctx, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int push_pub(fm_state *st, const char *path)
+{
+    if (st->npubs >= FM_MAX_PUB)
+        return -1;
+    snprintf(st->pubs[st->npubs], sizeof st->pubs[0], "%s", path);
+    st->npubs++;
+    state_save(st);
+    return 0;
+}
+
+static int bind_public(fm_state *st, const char *src, const char *dst, int is_dir, char *err, size_t errlen)
+{
+    char *argv[] = {"mount", "--bind", (char *)src, (char *)dst, NULL};
+    char local[256];
+    struct stat stbuf;
+
+    if (stat(dst, &stbuf) == 0) {
+        snprintf(err, errlen, "%s already exists", dst);
+        return -1;
+    }
+    {
+        char parent[FM_PATH_MAX];
+        char *slash;
+        snprintf(parent, sizeof parent, "%s", dst);
+        slash = strrchr(parent, '/');
+        if (slash && slash != parent) {
+            *slash = '\0';
+            if (fm_mkdir_p(parent, 0755) != 0) {
+                snprintf(err, errlen, "cannot create %s: %s", parent, strerror(errno));
+                return -1;
+            }
+        }
+    }
+    if (is_dir) {
+        if (mkdir(dst, 0755) != 0) {
+            snprintf(err, errlen, "cannot create %s: %s", dst, strerror(errno));
+            return -1;
+        }
+        (void)chown(dst, st->file_uid, st->file_gid);
+    } else {
+        int fd = open(dst, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0444);
+        if (fd < 0) {
+            snprintf(err, errlen, "cannot create %s: %s", dst, strerror(errno));
+            return -1;
+        }
+        close(fd);
+        (void)chown(dst, st->file_uid, st->file_gid);
+    }
+    if (fm_exec_ok(argv, NULL, local, sizeof local) != 0) {
+        fm_trim_trailing(local);
+        snprintf(err, errlen, "cannot bind %s: %s", dst, local[0] ? local : "mount failed");
+        if (is_dir)
+            rmdir(dst);
+        else
+            unlink(dst);
+        return -1;
+    }
+    return push_pub(st, dst);
+}
+
+static int expose_public(fm_state *st, const fm_mount_opts *opt, char *err, size_t errlen)
+{
+    char list[FM_PATH_MAX];
+    char line[FM_PATH_MAX + 160];
+    FILE *f;
+    DIR *d;
+    struct dirent *de;
+
+    if (opt && opt->no_fuse)
+        return 0;
+    if (!st->fuse_mount[0])
+        return 0;
+    snprintf(list, sizeof list, "%s/volumes", st->dir);
+    f = fopen(list, "r");
+    if (f) {
+        while (fgets(line, sizeof line, f)) {
+            char name[96];
+            char src[FM_PATH_MAX];
+            char dst[FM_PATH_MAX];
+            volume_name_of(line, name, sizeof name);
+            if (!name[0])
+                continue;
+            if (snprintf(src, sizeof src, "%s/%s", st->fuse_mount, name) >= (int)sizeof src ||
+                public_path_for(st, name, dst, sizeof dst) != 0) {
+                snprintf(err, errlen, "public mount path is too long");
+                fclose(f);
+                return -1;
+            }
+            if (wait_pred(st->fuse_pid, dir_ready, src, err, errlen, name) != 0) {
+                fclose(f);
+                return -1;
+            }
+            if (bind_public(st, src, dst, 1, err, errlen) != 0) {
+                fclose(f);
+                return -1;
+            }
+        }
+        fclose(f);
+    }
+    d = opendir(st->fuse_mount);
+    if (d) {
+        while ((de = readdir(d)) != NULL) {
+            char src[FM_PATH_MAX];
+            char dst[FM_PATH_MAX];
+            struct stat stbuf;
+            size_t n;
+            if (de->d_name[0] == '.')
+                continue;
+            n = strlen(de->d_name);
+            if (!((n > 4 && strcmp(de->d_name + n - 4, ".raw") == 0) || info_leaf_name(de->d_name)))
+                continue;
+            snprintf(src, sizeof src, "%s/%s", st->fuse_mount, de->d_name);
+            if (stat(src, &stbuf) != 0 || !S_ISREG(stbuf.st_mode))
+                continue;
+            {
+                char stem[FM_NAME_MAX];
+                char md5[33];
+                stem[0] = '\0';
+                if (md5_of_name(de->d_name, md5) == 0 ||
+                    (n > 4 && strcmp(de->d_name + n - 4, ".raw") == 0 && n >= 36)) {
+                    memcpy(md5, de->d_name, 32);
+                    md5[32] = '\0';
+                    stem_for_md5(st, md5, stem, sizeof stem);
+                }
+                if (!stem[0])
+                    fm_image_stem(st->source, stem, sizeof stem);
+                if (n > 4 && strcmp(de->d_name + n - 4, ".raw") == 0)
+                    snprintf(dst, sizeof dst, "%s/%s.raw", st->mountpoint, stem);
+                else if (n > 9 && strcmp(de->d_name + n - 9, "_info.txt") == 0)
+                    snprintf(dst, sizeof dst, "%s/%s_info.txt", st->mountpoint, stem);
+                else
+                    snprintf(dst, sizeof dst, "%s/%s_info.json", st->mountpoint, stem);
+            }
+            if (bind_public(st, src, dst, 0, err, errlen) != 0) {
+                closedir(d);
+                return -1;
+            }
+        }
+        closedir(d);
+    }
+    return 0;
 }
 
 static int wanted_part(const fm_mount_opts *opt, const fm_part *part)
@@ -888,16 +1215,6 @@ static int push_loop(fm_state *st, const char *dev)
         return -1;
     snprintf(st->loops[st->nloops], sizeof st->loops[0], "%s", dev);
     st->nloops++;
-    state_save(st);
-    return 0;
-}
-
-static int push_mount(fm_state *st, const char *path)
-{
-    if (st->nmounts >= FM_MAX_MOUNT)
-        return -1;
-    snprintf(st->mounts[st->nmounts], sizeof st->mounts[0], "%s", path);
-    st->nmounts++;
     state_save(st);
     return 0;
 }
@@ -1075,19 +1392,14 @@ static int obtain_secret(fm_job *job, const char *prompt, char *buf, size_t bufl
 
 static int lvm_filter(fm_job *job, const char *dev, char *config, size_t configlen)
 {
-    char loops[1024];
-    size_t n = 0;
-    int i;
-
-    loops[0] = '\0';
-    for (i = 0; i < job->st->nloops && n + 80 < sizeof loops; i++)
-        n += (size_t)snprintf(loops + n, sizeof loops - n, "\"a|^%s$|\",", job->st->loops[i]);
-    /* Every map from this image is accepted, so a volume group can see all of its
-       physical volumes. Host devices stay rejected. */
+    /* LVM rejects a filter regex that ends in '$'. Session maps and arrays are
+       accepted by prefix, so a volume group can see physical volumes that sit
+       on different images. Host devices stay rejected. */
+    (void)dev;
     return snprintf(config, configlen,
                     "devices { write_cache_state=0 obtain_device_list_from_udev=0 "
-                    "filter=[\"a|^/dev/mapper/fm%s|\",\"a|^/dev/md/fm%s|\",%s\"a|^%s$|\",\"r|.*|\"] }",
-                    job->st->id, job->st->id, loops, dev) < (int)configlen
+                    "filter=[\"a|^/dev/mapper/fm%s|\",\"a|^/dev/md/fm%s|\",\"r|.*|\"] }",
+                    job->st->id, job->st->id) < (int)configlen
                ? 0
                : -1;
 }
@@ -1102,31 +1414,131 @@ static int vg_ours(const fm_job *job, const char *name)
     return 0;
 }
 
-static int vg_exists(const char *name)
+static int dm_name_is_session(const fm_job *job, const char *dev)
 {
-    char *argv[] = {"lvm", "vgs", "--readonly", "--noheadings", "-o", "vg_name", NULL};
-    char out[4096];
+    char path[160];
+    char name[80];
+    FILE *f;
+    const char *base;
+    size_t n;
+
+    if (!dev || !dev[0])
+        return 0;
+    base = strrchr(dev, '/');
+    base = base ? base + 1 : dev;
+    snprintf(path, sizeof path, "/sys/block/%s/dm/name", base);
+    f = fopen(path, "r");
+    if (!f)
+        return 0;
+    if (!fgets(name, sizeof name, f)) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    fm_trim_trailing(name);
+    n = strlen(job->st->id);
+    return strncmp(name, "fm", 2) == 0 && strncmp(name + 2, job->st->id, n) == 0;
+}
+
+static int pv_is_session(const fm_job *job, const char *pv)
+{
+    char resolved[FM_PATH_MAX];
+    char mapper[80];
+    char md[80];
+    const char *use;
+    int i;
+
+    if (!pv || !pv[0])
+        return 0;
+    use = pv;
+    if (realpath(pv, resolved) != NULL)
+        use = resolved;
+    snprintf(mapper, sizeof mapper, "/dev/mapper/fm%s", job->st->id);
+    snprintf(md, sizeof md, "/dev/md/fm%s", job->st->id);
+    if (strncmp(pv, mapper, strlen(mapper)) == 0 || strncmp(use, mapper, strlen(mapper)) == 0 ||
+        strncmp(pv, md, strlen(md)) == 0 || strncmp(use, md, strlen(md)) == 0)
+        return 1;
+    if (dm_name_is_session(job, use) || dm_name_is_session(job, pv))
+        return 1;
+    if (job->st->nbd_dev[0] && (strcmp(pv, job->st->nbd_dev) == 0 || strcmp(use, job->st->nbd_dev) == 0))
+        return 1;
+    for (i = 0; i < job->st->nmore_nbd; i++) {
+        if (job->st->more_nbd[i][0] &&
+            (strcmp(pv, job->st->more_nbd[i]) == 0 || strcmp(use, job->st->more_nbd[i]) == 0))
+            return 1;
+    }
+    for (i = 0; i < job->st->nloops; i++) {
+        if (strcmp(pv, job->st->loops[i]) == 0 || strcmp(use, job->st->loops[i]) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int vg_on_host(fm_job *job, const char *name)
+{
+    char *argv[] = {"lvm", "pvs", "--readonly", "--noheadings", "--separator", "|", "-o", "vg_name,pv_name",
+                    NULL};
+    char out[8192];
     char *line;
     char *save = NULL;
     int st = 0;
+    int saw = 0;
 
     out[0] = '\0';
     if (fm_exec(argv, NULL, &st, out, sizeof out, NULL, 0) != 0)
         return 0;
     for (line = strtok_r(out, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        char *bar;
         while (*line == ' ' || *line == '\t')
             line++;
+        bar = strchr(line, '|');
+        if (!bar)
+            continue;
+        *bar = '\0';
         fm_trim_trailing(line);
-        if (strcmp(line, name) == 0)
-            return 1;
+        {
+            char *pv = bar + 1;
+            while (*pv == ' ' || *pv == '\t')
+                pv++;
+            fm_trim_trailing(pv);
+            if (strcmp(line, name) != 0)
+                continue;
+            saw = 1;
+            if (!pv_is_session(job, pv))
+                return 1;
+        }
     }
+    (void)saw;
     return 0;
 }
 
 static int handle_volume(fm_job *job, const char *dev, int partno, const char *name, int depth,
                          const char *hint);
 static void assemble_raids(fm_job *job);
+static void activate_lvms(fm_job *job);
 static int stop_mds(fm_state *st, int strict, char *err, size_t errlen);
+
+static int queue_lvm(fm_job *job, const char *dev, int partno, int depth)
+{
+    if (!job->opt->try_lvm) {
+        add_item(job->rep, partno, "", "LVM2_member", 0, "LVM left inactive");
+        return 0;
+    }
+    if (!fm_have_cmd("lvm")) {
+        add_item(job->rep, partno, "", "LVM2_member", 0, "lvm2 is not installed");
+        return 0;
+    }
+    if (job->nlvm >= FM_MAX_LVM) {
+        add_item(job->rep, partno, "", "LVM2_member", 0, "too many LVM physical volumes");
+        return 0;
+    }
+    snprintf(job->lvm[job->nlvm].dev, sizeof job->lvm[0].dev, "%s", dev);
+    snprintf(job->lvm[job->nlvm].md5, sizeof job->lvm[0].md5, "%s", job->image_md5);
+    job->lvm[job->nlvm].partno = partno;
+    job->lvm[job->nlvm].depth = depth;
+    job->nlvm++;
+    return 0;
+}
 
 static int handle_lvm(fm_job *job, const char *dev, int partno, int depth)
 {
@@ -1141,14 +1553,6 @@ static int handle_lvm(fm_job *job, const char *dev, int partno, int depth)
     char *on[14];
     char *lvs_argv[16];
 
-    if (!job->opt->try_lvm) {
-        add_item(job->rep, partno, "", "LVM2_member", 0, "LVM left inactive");
-        return 0;
-    }
-    if (!fm_have_cmd("lvm")) {
-        add_item(job->rep, partno, "", "LVM2_member", 0, "lvm2 is not installed");
-        return 0;
-    }
     if (lvm_filter(job, dev, config, sizeof config) != 0)
         return 0;
     pvs[0] = "lvm";
@@ -1180,7 +1584,7 @@ static int handle_lvm(fm_job *job, const char *dev, int partno, int depth)
     }
     if (vg_ours(job, vg))
         return 0;
-    if (vg_exists(vg)) {
+    if (vg_on_host(job, vg)) {
         char msg[192];
         snprintf(msg, sizeof msg, "volume group %s is already present on this host; not activated", vg);
         add_item(job->rep, partno, "", "LVM2_member", 0, msg);
@@ -1197,9 +1601,9 @@ static int handle_lvm(fm_job *job, const char *dev, int partno, int depth)
     on[8] = NULL;
     err[0] = '\0';
     if (fm_exec_ok(on, NULL, err, sizeof err) != 0) {
+        /* Read-only activation can report a lock error after the logical
+           volumes are already visible. Keep going when the group can be listed. */
         fm_trim_trailing(err);
-        add_item(job->rep, partno, "", "LVM2_member", 0, err[0] ? err : "vgchange --readonly -ay failed");
-        return 0;
     }
     if (job->st->nvgs < FM_MAX_VG) {
         snprintf(job->st->vgs[job->st->nvgs], sizeof job->st->vgs[0], "%s", vg);
@@ -1219,8 +1623,9 @@ static int handle_lvm(fm_job *job, const char *dev, int partno, int depth)
     lvs_argv[10] = vg;
     lvs_argv[11] = NULL;
     out[0] = '\0';
-    if (fm_exec(lvs_argv, NULL, &st, out, sizeof out, err, sizeof err) != 0) {
-        add_item(job->rep, partno, "", "LVM2_member", 0, "cannot list logical volumes");
+    if (fm_exec(lvs_argv, NULL, &st, out, sizeof out, err, sizeof err) != 0 || !out[0]) {
+        add_item(job->rep, partno, "", "LVM2_member", 0,
+                 err[0] ? err : "cannot list logical volumes");
         return 0;
     }
     save = NULL;
@@ -1251,6 +1656,33 @@ static int handle_lvm(fm_job *job, const char *dev, int partno, int depth)
         handle_volume(job, leaf, partno, dir, depth + 1, "");
     }
     return 0;
+}
+
+static void activate_lvms(fm_job *job)
+{
+    struct fm_lvm_mem mem[FM_MAX_LVM];
+    int n;
+    int i;
+
+    n = job->nlvm;
+    if (n <= 0)
+        return;
+    if (n > FM_MAX_LVM)
+        n = FM_MAX_LVM;
+    memcpy(mem, job->lvm, (size_t)n * sizeof mem[0]);
+    job->nlvm = 0;
+    for (i = 0; i < n; i++) {
+        int j;
+        int span = 0;
+        snprintf(job->image_md5, sizeof job->image_md5, "%s", mem[i].md5);
+        for (j = 0; j < n; j++) {
+            if (mem[j].md5[0] && mem[i].md5[0] && strcmp(mem[j].md5, mem[i].md5) != 0)
+                span = 1;
+        }
+        if (span)
+            snprintf(job->image_md5, sizeof job->image_md5, "span");
+        handle_lvm(job, mem[i].dev, mem[i].partno, mem[i].depth);
+    }
 }
 
 static int luks_try(const char *dev, const char *map, const char *key_path, const char *pass)
@@ -1411,11 +1843,14 @@ static int bitlocker_try(fm_job *job, const char *dev, const char *name, const c
         bitlocker_stop(pid, dest);
         return -1;
     }
-    if (job->st->nhelpers < FM_MAX_HELPER) {
-        snprintf(job->st->helpers[job->st->nhelpers], sizeof job->st->helpers[0], "%s", dest);
-        job->st->nhelpers++;
+    if (job->st->nhelpers >= FM_MAX_HELPER || (pid > 0 && job->st->nhelper_pids >= FM_MAX_HELPER)) {
+        fm_loop_detach(loop_out);
+        bitlocker_stop(pid, dest);
+        return -1;
     }
-    if (pid > 0 && job->st->nhelper_pids < FM_MAX_HELPER)
+    snprintf(job->st->helpers[job->st->nhelpers], sizeof job->st->helpers[0], "%s", dest);
+    job->st->nhelpers++;
+    if (pid > 0)
         job->st->helper_pids[job->st->nhelper_pids++] = pid;
     state_save(job->st);
     push_loop(job->st, loop_out);
@@ -1497,57 +1932,6 @@ static int handle_bitlocker(fm_job *job, const char *dev, int partno, const char
     add_item(job->rep, partno, name, "BitLocker", 0, "password did not open this volume");
     return 0;
 }
-
-static int handle_apfs(fm_job *job, const char *dev, int partno, const char *name)
-{
-    char target[FM_PATH_MAX];
-    char opts[128];
-    char log[FM_PATH_MAX];
-    char err[FM_ERR_MAX];
-    char *argv[8];
-    pid_t pid;
-
-    if (!fm_have_cmd("apfs-fuse")) {
-        add_item(job->rep, partno, name, "apfs", 0,
-                 "apfs-fuse is not installed (https://github.com/sgan81/apfs-fuse)");
-        return 0;
-    }
-    err[0] = '\0';
-    if (create_hidden_volume(job->st, name, target, sizeof target, err, sizeof err) != 0) {
-        add_item(job->rep, partno, name, "apfs", 0, err[0] ? err : "cannot prepare directory");
-        return 0;
-    }
-    snprintf(opts, sizeof opts, "ro,allow_other,uid=%u,gid=%u", (unsigned)job->uid, (unsigned)job->gid);
-    snprintf(log, sizeof log, "%s/apfs.log", job->st->dir);
-    argv[0] = "apfs-fuse";
-    argv[1] = "-o";
-    argv[2] = opts;
-    argv[3] = (char *)dev;
-    argv[4] = target;
-    argv[5] = NULL;
-    pid = spawn_helper(argv, log);
-    err[0] = '\0';
-    if (pid < 0 || wait_pred(pid, mount_ready, target, err, sizeof err, "apfs-fuse") != 0) {
-        fm_trim_trailing(err);
-        add_item(job->rep, partno, name, "apfs", 0, err[0] ? err : "apfs-fuse failed");
-        discard_volume(job->st, name, 0);
-        return 0;
-    }
-    if (publish_volume(job->st, name, "dir", "apfs", target, err, sizeof err) != 0) {
-        add_item(job->rep, partno, name, "apfs", 0, err[0] ? err : "cannot publish directory");
-        discard_volume(job->st, name, 1);
-        return 0;
-    }
-    push_mount(job->st, target);
-    if (pid > 0 && job->st->nhelper_pids < FM_MAX_HELPER)
-        job->st->helper_pids[job->st->nhelper_pids++] = pid;
-    state_save(job->st);
-    add_item(job->rep, partno, name, "apfs", 1, "read-only apfs-fuse volume 0");
-    announce_volume(job, name, target, sizeof target);
-    return 0;
-}
-
-static void kill_pid(pid_t pid);
 
 static void drop_vss(fm_state *st, int slot)
 {
@@ -1672,7 +2056,7 @@ static int queue_raid(fm_job *job, const char *dev, int partno, const char *name
         add_item(job->rep, partno, name, "linux_raid_member", 0, "RAID left unassembled");
         return 0;
     }
-    if (!fm_have_cmd("mdadm")) {
+    if (!fm_have_cmd("mdadm") && !job->opt->raid_level_set) {
         add_item(job->rep, partno, name, "linux_raid_member", 0, "mdadm is not installed");
         return 0;
     }
@@ -1707,6 +2091,8 @@ static void canonical_type(const char *in, char *out, size_t len)
         snprintf(out, len, "linux_raid_member");
     else if (strcmp(tmp, "ntfs3") == 0)
         snprintf(out, len, "ntfs");
+    else if (strcmp(tmp, "fat32") == 0 || strcmp(tmp, "fat16") == 0 || strcmp(tmp, "fat12") == 0)
+        snprintf(out, len, "vfat");
     else if (strcmp(tmp, "zfs") == 0 || strcmp(tmp, "zfs_member") == 0)
         snprintf(out, len, "zfs_member");
     else if (strcmp(tmp, "ldm") == 0)
@@ -1770,7 +2156,7 @@ static int uncover(fm_job *job, const char *dev, int partno, const char *name, i
         close(fd);
         return 0;
     }
-    fm_part_scan(blk_read, &ctx, bytes, table);
+    fm_part_scan_opt(blk_read, &ctx, bytes, table, job->opt->scan_step ? job->opt->scan_step : 512);
     close(fd);
     if (table->whole_disk || strcmp(table->scheme, "none") == 0 || table->nparts <= 0) {
         int rc = 0;
@@ -1809,6 +2195,47 @@ static int uncover(fm_job *job, const char *dev, int partno, const char *name, i
     free(child);
     free(table);
     return 1;
+}
+
+static void publish_fs_views(fm_job *job, const char *dev, int partno, const char *name, const char *type)
+{
+    char views[16][80];
+    int n;
+    int i;
+    const char *only = NULL;
+
+    if (strcmp(type, "apfs") == 0)
+        only = job->opt->apfs_volume;
+    else if (strcmp(type, "btrfs") == 0)
+        only = job->opt->btrfs_subvol;
+    else if (strcmp(type, "zfs") == 0 || strcmp(type, "zfs_member") == 0)
+        only = job->opt->zfs_dataset;
+    if (only && only[0])
+        return;
+    n = fm_volfs_list_views(type, dev, views, 16);
+    for (i = 1; i < n; i++) {
+        char vname[80];
+        char spec[FM_PATH_MAX];
+        char target[FM_PATH_MAX];
+        char err[FM_ERR_MAX];
+        fm_volfs *probe = NULL;
+        if (snprintf(vname, sizeof vname, "%sv%d", name, i) >= (int)sizeof vname)
+            continue;
+        if (snprintf(spec, sizeof spec, "%s#%s", dev, views[i]) >= (int)sizeof spec)
+            continue;
+        err[0] = '\0';
+        if (fm_volfs_open(type, spec, &probe, err, sizeof err) != 0) {
+            add_item(job->rep, partno, vname, type, 0, err[0] ? err : "cannot read extra volume");
+            continue;
+        }
+        fm_volfs_close(probe);
+        if (publish_volume(job->st, vname, "fs", type, spec, err, sizeof err) != 0) {
+            add_item(job->rep, partno, vname, type, 0, err[0] ? err : "cannot publish extra volume");
+            continue;
+        }
+        add_item(job->rep, partno, vname, type, 1, views[i]);
+        announce_volume(job, vname, target, sizeof target);
+    }
 }
 
 static int handle_volume(fm_job *job, const char *dev, int partno, const char *name, int depth,
@@ -1856,7 +2283,7 @@ static int handle_volume(fm_job *job, const char *dev, int partno, const char *n
     if (strcmp(type, "crypto_LUKS") == 0)
         return handle_luks(job, dev, partno, name, depth);
     if (strcmp(type, "LVM2_member") == 0)
-        return handle_lvm(job, dev, partno, depth);
+        return queue_lvm(job, dev, partno, depth);
     if (strcmp(type, "BitLocker") == 0)
         return handle_bitlocker(job, dev, partno, name, depth);
     if (strcmp(type, "LDM") == 0) {
@@ -1884,15 +2311,13 @@ static int handle_volume(fm_job *job, const char *dev, int partno, const char *n
         }
         return queue_raid(job, dev, partno, name);
     }
-    if (strcmp(type, "apfs") == 0)
-        return handle_apfs(job, dev, partno, name);
     if (!type[0]) {
         add_item(job->rep, partno, name, hint ? hint : "", 0, "no filesystem recognized");
         return 0;
     }
     err[0] = '\0';
     {
-        char view[64];
+        char view[FM_PATH_MAX];
         char boot_note[64];
         char line[FM_ERR_MAX + 64];
         const char *mount_dev = dev;
@@ -1913,6 +2338,19 @@ static int handle_volume(fm_job *job, const char *dev, int partno, const char *n
             job_info(job, line);
             return 0;
         }
+        {
+            const char *only = NULL;
+            if (strcmp(type, "apfs") == 0)
+                only = job->opt->apfs_volume;
+            else if (strcmp(type, "btrfs") == 0)
+                only = job->opt->btrfs_subvol;
+            else if (strcmp(type, "zfs") == 0 || strcmp(type, "zfs_member") == 0)
+                only = job->opt->zfs_dataset;
+            if (only && only[0]) {
+                if (snprintf(view, sizeof view, "%s#%s", mount_dev, only) < (int)sizeof view)
+                    mount_dev = view;
+            }
+        }
         if (fm_volfs_open(type, mount_dev, &probe, err, sizeof err) != 0) {
             add_item(job->rep, partno, name, type, 0, err[0] ? err : "cannot read filesystem");
             snprintf(line, sizeof line, "skipped %s: %s", name, err[0] ? err : "cannot read filesystem");
@@ -1924,6 +2362,7 @@ static int handle_volume(fm_job *job, const char *dev, int partno, const char *n
             add_item(job->rep, partno, name, type, 0, err[0] ? err : "cannot publish directory");
             return 0;
         }
+        publish_fs_views(job, mount_dev, partno, name, type);
         if (boot_note[0] && label[0])
             snprintf(detail, sizeof detail, "%s, %s, read-only", label, boot_note);
         else if (boot_note[0])
@@ -2372,6 +2811,153 @@ static int md_known(char names[][32], int n, const char *block)
     return 0;
 }
 
+static int raid_order_slot(const char *token, const struct fm_raid_mem *mem, int n)
+{
+    int i;
+    if (!token || !token[0] || strcmp(token, "missing") == 0)
+        return -2;
+    for (i = 0; i < n; i++) {
+        char pnum[16];
+        snprintf(pnum, sizeof pnum, "p%d", mem[i].partno);
+        if (strcmp(token, mem[i].name) == 0 || strcmp(token, mem[i].dev) == 0 || strcmp(token, pnum) == 0)
+            return i;
+        if (token[0] == 'p' && atoi(token + 1) == mem[i].partno)
+            return i;
+    }
+    if (token[0] >= '0' && token[0] <= '9') {
+        int partno = atoi(token);
+        for (i = 0; i < n; i++) {
+            if (mem[i].partno == partno)
+                return i;
+        }
+    }
+    return -1;
+}
+
+static int reconstruct_raid(fm_job *job, struct fm_raid_mem *mem, int *group, int ng, const char *level_hint,
+                            char *dev_out, size_t devlen, pid_t *pid_out, char *err, size_t errlen)
+{
+    fm_raid_geo geo;
+    fm_raid_geo one;
+    const char *ordered[FM_RAID_MAX];
+    char spec[FM_PATH_MAX];
+    char log[FM_PATH_MAX];
+    int roles[FM_RAID_MAX];
+    int i;
+    int disks;
+    int slot;
+
+    memset(&geo, 0, sizeof geo);
+    geo.role = -1;
+    for (i = 0; i < FM_RAID_MAX; i++) {
+        ordered[i] = "missing";
+        roles[i] = -1;
+    }
+    for (i = 0; i < ng; i++) {
+        if (fm_raid_read_member(mem[group[i]].dev, &one, err, errlen) == 0) {
+            if (!geo.raid_disks)
+                geo = one;
+            if (one.role >= 0 && one.role < FM_RAID_MAX)
+                roles[one.role] = group[i];
+        }
+    }
+    if (job->opt->raid_level_set)
+        geo.level = job->opt->raid_level;
+    else if (!geo.raid_disks && level_hint) {
+        if (strcmp(level_hint, "raid0") == 0)
+            geo.level = 0;
+        else if (strcmp(level_hint, "raid1") == 0)
+            geo.level = 1;
+        else if (strcmp(level_hint, "raid4") == 0)
+            geo.level = 4;
+        else if (strcmp(level_hint, "raid5") == 0)
+            geo.level = 5;
+        else if (strcmp(level_hint, "raid6") == 0)
+            geo.level = 6;
+        else if (strcmp(level_hint, "raid10") == 0)
+            geo.level = 10;
+    }
+    if (job->opt->raid_chunk_set)
+        geo.chunk = job->opt->raid_chunk;
+    if (job->opt->raid_layout_set)
+        geo.layout = job->opt->raid_layout;
+    disks = geo.raid_disks > 0 ? geo.raid_disks : ng;
+    if (job->opt->raid_missing_set && disks < FM_RAID_MAX)
+        disks = disks > ng ? disks : ng + 1;
+    if (disks < 1 || disks > FM_RAID_MAX) {
+        snprintf(err, errlen, "RAID geometry is not usable");
+        return -1;
+    }
+    geo.raid_disks = disks;
+    if (job->opt->raid_order && job->opt->raid_order[0]) {
+        char copy[512];
+        char *save = NULL;
+        char *tok;
+        int at = 0;
+        if (strlen(job->opt->raid_order) >= sizeof copy) {
+            snprintf(err, errlen, "RAID order list is too long");
+            return -1;
+        }
+        snprintf(copy, sizeof copy, "%s", job->opt->raid_order);
+        for (tok = strtok_r(copy, ",", &save); tok && at < disks; tok = strtok_r(NULL, ",", &save)) {
+            int which = raid_order_slot(tok, mem, job->nraid > 0 ? job->nraid : FM_MAX_MD_MEM);
+            /* job->nraid was cleared; search the group instead */
+            which = -1;
+            for (i = 0; i < ng; i++) {
+                char pnum[16];
+                snprintf(pnum, sizeof pnum, "p%d", mem[group[i]].partno);
+                if (strcmp(tok, mem[group[i]].name) == 0 || strcmp(tok, mem[group[i]].dev) == 0 ||
+                    strcmp(tok, pnum) == 0 || (tok[0] >= '0' && atoi(tok) == mem[group[i]].partno))
+                    which = group[i];
+            }
+            if (strcmp(tok, "missing") == 0)
+                ordered[at++] = "missing";
+            else if (which >= 0)
+                ordered[at++] = mem[which].dev;
+            else {
+                snprintf(err, errlen, "RAID order member %s was not found", tok);
+                return -1;
+            }
+        }
+        disks = at > 0 ? at : disks;
+        geo.raid_disks = disks;
+        if (job->opt->raid_missing_set && job->opt->raid_missing >= 0 && job->opt->raid_missing < disks)
+            ordered[job->opt->raid_missing] = "missing";
+    } else {
+        int placed = 0;
+        for (i = 0; i < disks; i++) {
+            if (roles[i] >= 0) {
+                ordered[i] = mem[roles[i]].dev;
+                placed++;
+            }
+        }
+        if (!placed) {
+            for (i = 0; i < ng && i < disks; i++)
+                ordered[i] = mem[group[i]].dev;
+        }
+        if (job->opt->raid_missing_set && job->opt->raid_missing >= 0 && job->opt->raid_missing < disks)
+            ordered[job->opt->raid_missing] = "missing";
+    }
+    if (geo.chunk == 0)
+        geo.chunk = 65536;
+    if (job->st->nraidnbd >= FM_MAX_RAID) {
+        snprintf(err, errlen, "too many reconstructed RAID arrays");
+        return -1;
+    }
+    slot = job->st->nraidnbd;
+    snprintf(spec, sizeof spec, "%s/raid-%d.spec", job->st->dir, slot);
+    snprintf(log, sizeof log, "%s/raid-%d.log", job->st->dir, slot);
+    if (fm_raid_write_spec(spec, &geo, ordered, disks, err, errlen) != 0)
+        return -1;
+    if (fm_nbd_serve_raid(spec, log, dev_out, devlen, pid_out, err, errlen) != 0)
+        return -1;
+    snprintf(job->st->raid_devs[slot], sizeof job->st->raid_devs[0], "%s", dev_out);
+    job->st->raid_pids[slot] = *pid_out;
+    job->st->nraidnbd++;
+    state_save(job->st);
+    return 0;
+}
+
 static void assemble_raids(fm_job *job)
 {
     struct fm_raid_mem mem[FM_MAX_MD_MEM];
@@ -2399,7 +2985,23 @@ static void assemble_raids(fm_job *job)
         if (md_examine(mem[i].dev, info[i].uuid, sizeof info[i].uuid, info[i].level, sizeof info[i].level, mdname,
                        sizeof mdname, &info[i].devices) == 0)
             info[i].ok = 1;
-        else
+        else {
+            fm_raid_geo geo;
+            char local[FM_ERR_MAX];
+            local[0] = '\0';
+            if (fm_raid_read_member(mem[i].dev, &geo, local, sizeof local) == 0) {
+                info[i].ok = 1;
+                snprintf(info[i].uuid, sizeof info[i].uuid, "%s", geo.uuid);
+                snprintf(info[i].level, sizeof info[i].level, "raid%d", geo.level);
+                info[i].devices = geo.raid_disks;
+            }
+        }
+        if (!info[i].ok && job->opt->raid_level_set) {
+            info[i].ok = 1;
+            snprintf(info[i].uuid, sizeof info[i].uuid, "manual");
+            snprintf(info[i].level, sizeof info[i].level, "raid%d", job->opt->raid_level);
+            info[i].devices = 0;
+        } else if (!info[i].ok)
             add_item(job->rep, mem[i].partno, mem[i].name, "linux_raid_member", 0, "cannot read the md superblock");
     }
     for (i = 0; i < n; i++) {
@@ -2473,10 +3075,16 @@ static void assemble_raids(fm_job *job)
                         (md_is_readonly(held) || md_set_readonly(held) == 0)) {
                         snprintf(path, sizeof path, "/dev/%s", held);
                     } else {
+                        char ndev[64];
+                        pid_t pid = 0;
                         fm_trim_trailing(err);
-                        add_item(job->rep, mem[group[0]].partno, mem[group[0]].name, info[i].level, 0,
-                                 err[0] ? err : "mdadm --assemble --readonly failed");
-                        continue;
+                        if (reconstruct_raid(job, mem, group, ng, info[i].level, ndev, sizeof ndev, &pid, err,
+                                             sizeof err) != 0) {
+                            add_item(job->rep, mem[group[0]].partno, mem[group[0]].name, info[i].level, 0,
+                                     err[0] ? err : "mdadm --assemble --readonly failed");
+                            continue;
+                        }
+                        snprintf(path, sizeof path, "%s", ndev);
                     }
                 } else {
                     const char *base;
@@ -2496,9 +3104,11 @@ static void assemble_raids(fm_job *job)
         }
         if (realpath(path, resolved) == NULL)
             snprintf(resolved, sizeof resolved, "%s", path);
-        snprintf(job->st->mds[slot], sizeof job->st->mds[0], "%s", path);
-        job->st->nmds++;
-        state_save(job->st);
+        if (strncmp(path, "/dev/nbd", 8) != 0) {
+            snprintf(job->st->mds[slot], sizeof job->st->mds[0], "%s", path);
+            job->st->nmds++;
+            state_save(job->st);
+        }
         partno = mem[group[0]].partno;
         for (j = 1; j < ng; j++) {
             if (mem[group[j]].partno < partno)
@@ -2528,6 +3138,10 @@ static void assemble_raids(fm_job *job)
                 snprintf(mount_node, sizeof mount_node, "md%d", slot);
         }
         add_item(job->rep, partno, mount_node, info[i].level[0] ? info[i].level : "raid", 1, detail);
+        if (strncmp(mount_node, "span_", 5) == 0)
+            snprintf(job->image_md5, sizeof job->image_md5, "span");
+        else if (mem[group[0]].md5[0])
+            snprintf(job->image_md5, sizeof job->image_md5, "%s", mem[group[0]].md5);
         mount_dev = resolved;
         if (strcmp(info[i].level, "container") == 0) {
             nafter = md_list(after, 64);
@@ -2597,6 +3211,25 @@ static int teardown(fm_state *st, int lazy, int strict, char *err, size_t errlen
     int i;
     char local[FM_ERR_MAX];
 
+    /* Public bind mounts sit on the FUSE tree, so they have to go first. */
+    for (i = st->npubs - 1; i >= 0; i--) {
+        struct stat pubst;
+        int is_dir = 0;
+        if (stat(st->pubs[i], &pubst) == 0)
+            is_dir = S_ISDIR(pubst.st_mode);
+        if (fm_umount_path(st->pubs[i], lazy, local, sizeof local) != 0 && strict && !lazy) {
+            if (err && errlen)
+                snprintf(err, errlen, "%s: %s", st->pubs[i], local[0] ? local : "busy");
+            state_save(st);
+            return -1;
+        }
+        if (is_dir)
+            rmdir(st->pubs[i]);
+        else
+            unlink(st->pubs[i]);
+    }
+    st->npubs = 0;
+
     /* The FUSE process is what holds the volume devices open. It has to exit
        before device-mapper, LUKS, and NBD can be released. */
     if (st->fuse_mount[0]) {
@@ -2626,8 +3259,10 @@ static int teardown(fm_state *st, int lazy, int strict, char *err, size_t errlen
     }
     st->ncrypts = 0;
     for (i = 0; i < st->nvgs; i++) {
-        char *argv[] = {"lvm", "vgchange", "--readonly", "-an", st->vgs[i], NULL};
-        fm_exec_ok(argv, NULL, NULL, 0);
+        char *ro[] = {"lvm", "vgchange", "--readonly", "-an", st->vgs[i], NULL};
+        char *rw[] = {"lvm", "vgchange", "-an", st->vgs[i], NULL};
+        if (fm_exec_ok(ro, NULL, NULL, 0) != 0)
+            fm_exec_ok(rw, NULL, NULL, 0);
     }
     st->nvgs = 0;
     if (stop_mds(st, strict && !lazy, err, errlen) != 0) {
@@ -2656,6 +3291,17 @@ static int teardown(fm_state *st, int lazy, int strict, char *err, size_t errlen
         st->vss_pids[i] = 0;
     }
     st->nvss = 0;
+    for (i = st->nraidnbd - 1; i >= 0; i--) {
+        int wait_i;
+        if (st->raid_devs[i][0])
+            fm_nbd_disconnect(st->raid_devs[i]);
+        for (wait_i = 0; wait_i < 50 && st->raid_pids[i] > 1 && kill(st->raid_pids[i], 0) == 0; wait_i++)
+            usleep(100000);
+        kill_pid(st->raid_pids[i]);
+        st->raid_devs[i][0] = '\0';
+        st->raid_pids[i] = 0;
+    }
+    st->nraidnbd = 0;
     for (i = st->ndms - 1; i >= 0; i--) {
         if (fm_dm_remove(st->dms[i]) != 0 && strict && !lazy) {
             if (err && errlen)
@@ -2715,8 +3361,10 @@ static int teardown(fm_state *st, int lazy, int strict, char *err, size_t errlen
     for (i = 0; i < st->nhelper_pids; i++)
         kill_pid(st->helper_pids[i]);
     st->nhelper_pids = 0;
-    if (st->created_mp && st->mountpoint[0])
+    if (st->created_mp && st->mountpoint[0] && strcmp(st->mountpoint, "/run/media") != 0)
         rmdir(st->mountpoint);
+    if (st->fuse_mount[0] && strncmp(st->fuse_mount, st->dir, strlen(st->dir)) == 0)
+        rmdir(st->fuse_mount);
     if (st->dir[0]) {
         char path[FM_PATH_MAX];
         DIR *d;
@@ -2735,6 +3383,7 @@ static int teardown(fm_state *st, int lazy, int strict, char *err, size_t errlen
             rmdir(st->fuse_mount);
         rmdir(st->dir);
     }
+    fm_block_restore_rw();
     return 0;
 }
 
@@ -2745,6 +3394,7 @@ static int find_state(const char *mountpoint, fm_state *st)
     char resolved[FM_PATH_MAX];
     const char *root = fm_state_root();
     const char *needle = mountpoint;
+    int i;
 
     if (fm_realpath(mountpoint, resolved, sizeof resolved) == 0)
         needle = resolved;
@@ -2758,9 +3408,23 @@ static int find_state(const char *mountpoint, fm_state *st)
         snprintf(path, sizeof path, "%s/%s/state", root, de->d_name);
         if (state_load_file(path, st) != 0)
             continue;
-        if (strcmp(st->mountpoint, needle) == 0) {
+        if (strcmp(st->mountpoint, needle) == 0 && strcmp(st->mountpoint, "/run/media") != 0) {
             closedir(d);
             return 0;
+        }
+        if (strcmp(st->source, needle) == 0) {
+            closedir(d);
+            return 0;
+        }
+        for (i = 0; i < st->npubs; i++) {
+            char pubres[FM_PATH_MAX];
+            const char *pub = st->pubs[i];
+            if (fm_realpath(st->pubs[i], pubres, sizeof pubres) == 0)
+                pub = pubres;
+            if (strcmp(pub, needle) == 0 || strcmp(st->pubs[i], mountpoint) == 0) {
+                closedir(d);
+                return 0;
+            }
         }
     }
     closedir(d);
@@ -2784,9 +3448,9 @@ int fm_probe(const char *source, const fm_mount_opts *opt, fm_probe_info *out, c
         return -1;
     }
     snprintf(out->source, sizeof out->source, "%s", resolved);
-    snprintf(work, sizeof work, "/tmp/fmnt-probe-%d", (int)getpid());
-    if (fm_mkdir_p(work, 0700) != 0) {
-        snprintf(err, errlen, "cannot create %s", work);
+    snprintf(work, sizeof work, "/tmp/fmnt-probe-XXXXXX");
+    if (!mkdtemp(work)) {
+        snprintf(err, errlen, "cannot create a probe work directory: %s", strerror(errno));
         return -1;
     }
     memset(&dec, 0, sizeof dec);
@@ -2799,6 +3463,7 @@ int fm_probe(const char *source, const fm_mount_opts *opt, fm_probe_info *out, c
             out->size = dec.hinted_size;
         decode_release(&dec, 0);
         fm_rm_tree(work);
+        fm_block_restore_rw();
         return -1;
     }
     out->size = fm_image_size(dec.img);
@@ -2816,11 +3481,12 @@ int fm_probe(const char *source, const fm_mount_opts *opt, fm_probe_info *out, c
         snprintf(p->detail, sizeof p->detail, "%s", dec.note);
         out->table.nparts = 1;
     } else {
-        fm_part_scan(fm_image_read_fn, dec.img, out->size, &out->table);
+        fm_part_scan_opt(fm_image_read_fn, dec.img, out->size, &out->table, opt && opt->scan_step ? opt->scan_step : 512);
     }
     fm_image_ewf_meta(dec.img, out->ewf_meta, sizeof out->ewf_meta);
     decode_release(&dec, 0);
     fm_rm_tree(work);
+    fm_block_restore_rw();
     return 0;
 }
 
@@ -3069,6 +3735,8 @@ static void stage_disk(fm_job *job, const fm_probe_info *probe, struct fm_staged
             char name[80];
             char hint[32];
             char dev[64];
+            if (region->imageno > 0 && region->imageno != job->image_index + 1)
+                continue;
             hint[0] = '\0';
             snprintf(name, sizeof name, "o%d", i + 1);
             tag_leaf(job, name, sizeof name);
@@ -3211,12 +3879,15 @@ static void finish_staged(fm_job *job, struct fm_staged *ready, int nready)
     for (i = 0; i < 4; i++) {
         int want = job->want_ldm;
         int queued = job->nraid;
-        if (!want && queued <= 0)
+        int lvm = job->nlvm;
+        if (!want && queued <= 0 && lvm <= 0)
             break;
         if (want)
             assemble_ldm(job);
         if (job->nraid > 0)
             assemble_raids(job);
+        if (job->nlvm > 0)
+            activate_lvms(job);
     }
 }
 
@@ -3234,6 +3905,7 @@ int fm_mount(const char *source, const char *mountpoint, const fm_mount_opts *op
     char md5[33];
     struct stat stbuf;
     int i;
+    int created_parent = 0;
     char msg[256];
 
     memset(&default_opt, 0, sizeof default_opt);
@@ -3245,7 +3917,7 @@ int fm_mount(const char *source, const char *mountpoint, const fm_mount_opts *op
     if (!opt)
         opt = &default_opt;
     if (opt->nregions > 0 && opt->only_count > 0) {
-        snprintf(err, errlen, "use either --part or --offset");
+        snprintf(err, errlen, "use either -p/--part or --offset");
         return -1;
     }
     if (rep)
@@ -3266,20 +3938,26 @@ int fm_mount(const char *source, const char *mountpoint, const fm_mount_opts *op
         snprintf(err, errlen, "%s is not a file or block device", resolved_src);
         return -1;
     }
-    if (fm_resolve_create(mountpoint, resolved_mp, sizeof resolved_mp) != 0) {
-        snprintf(err, errlen, "cannot resolve mount directory %s", mountpoint);
+    if (S_ISBLK(stbuf.st_mode) && fm_block_force_ro(resolved_src, err, errlen) != 0)
+        return -1;
+    if (resolve_mount_parent(mountpoint, opt->no_fuse, resolved_mp, sizeof resolved_mp, &created_parent, err, errlen) !=
+        0) {
+        fm_block_restore_rw();
         return -1;
     }
     if (dangerous_mountpoint(resolved_mp) || strncmp(resolved_mp, fm_state_root(), strlen(fm_state_root())) == 0) {
         snprintf(err, errlen, "refusing to mount on %s", resolved_mp);
+        fm_block_restore_rw();
         return -1;
     }
     if (strchr(resolved_src, '\n') || strchr(resolved_mp, '\n')) {
         snprintf(err, errlen, "paths containing newlines are not supported");
+        fm_block_restore_rw();
         return -1;
     }
     if (strlen(resolved_mp) + 16 >= FM_PATH_MAX) {
         snprintf(err, errlen, "mount directory path is too long");
+        fm_block_restore_rw();
         return -1;
     }
     if (stat(resolved_mp, &stbuf) == 0) {
@@ -3287,7 +3965,7 @@ int fm_mount(const char *source, const char *mountpoint, const fm_mount_opts *op
             snprintf(err, errlen, "%s is not a directory", resolved_mp);
             return -1;
         }
-        if (!mount_dir_usable(resolved_mp)) {
+        if (!default_media_parent(resolved_mp) && !mount_dir_usable(resolved_mp)) {
             snprintf(err, errlen, "%s is not empty", resolved_mp);
             return -1;
         }
@@ -3304,8 +3982,12 @@ int fm_mount(const char *source, const char *mountpoint, const fm_mount_opts *op
     invoking_ids(&st.file_uid, &st.file_gid);
     st.file_mode = 0444;
     st.allow_exec = 0;
+    st.nimages = 1;
+    st.pub_bare = 0;
+    st.created_mp = created_parent;
     if (fm_mkdir_p(st.dir, 0750) != 0) {
         snprintf(err, errlen, "cannot create %s", st.dir);
+        fm_block_restore_rw();
         return -1;
     }
     chown(st.dir, st.file_uid, st.file_gid);
@@ -3344,11 +4026,13 @@ int fm_mount(const char *source, const char *mountpoint, const fm_mount_opts *op
         snprintf(p->detail, sizeof p->detail, "%s", dec.note);
         probe.table.nparts = 1;
     } else {
-        fm_part_scan(fm_image_read_fn, dec.img, probe.size, &probe.table);
+        fm_part_scan_opt(fm_image_read_fn, dec.img, probe.size, &probe.table, opt->scan_step ? opt->scan_step : 512);
     }
     md5[0] = '\0';
-    fm_image_ewf_md5(dec.img, md5);
+    if (fm_image_ewf_md5(dec.img, md5) != 0)
+        fm_source_md5(resolved_src, md5, NULL, 0);
     fm_image_ewf_meta(dec.img, probe.ewf_meta, sizeof probe.ewf_meta);
+    write_stem(&st, md5, resolved_src);
     decode_release(&dec, 1);
     if (rep) {
         snprintf(rep->format, sizeof rep->format, "%s", probe.format);
@@ -3368,15 +4052,21 @@ int fm_mount(const char *source, const char *mountpoint, const fm_mount_opts *op
     }
 
     if (stat(resolved_mp, &stbuf) != 0) {
-        if (mkdir(resolved_mp, 0755) != 0) {
+        if (fm_mkdir_p(resolved_mp, 0755) != 0) {
             snprintf(err, errlen, "cannot create %s: %s", resolved_mp, strerror(errno));
             teardown(&st, 1, 0, NULL, 0);
             return -1;
         }
         st.created_mp = 1;
         (void)chown(resolved_mp, st.file_uid, st.file_gid);
+    } else if (created_parent) {
+        st.created_mp = 1;
+        (void)chown(resolved_mp, st.file_uid, st.file_gid);
     }
-    snprintf(st.fuse_mount, sizeof st.fuse_mount, "%s", st.mountpoint);
+    if (prepare_fuse_view(&st, opt->no_fuse, err, errlen) != 0) {
+        teardown(&st, 1, 0, NULL, 0);
+        return -1;
+    }
     state_save(&st);
     if (!opt->no_fuse && start_fuse(&st, err, errlen) != 0) {
         teardown(&st, 1, 0, NULL, 0);
@@ -3425,7 +4115,12 @@ int fm_mount(const char *source, const char *mountpoint, const fm_mount_opts *op
     } else {
         struct fm_staged *ready = calloc(512, sizeof *ready);
         int nready = 0;
-        stage_disk(&job, &probe, ready, &nready, ready ? 512 : 0);
+        if (!ready) {
+            snprintf(err, errlen, "out of memory");
+            teardown(&st, 1, 0, NULL, 0);
+            return -1;
+        }
+        stage_disk(&job, &probe, ready, &nready, 512);
         finish_staged(&job, ready, nready);
         free(ready);
     }
@@ -3436,6 +4131,11 @@ int fm_mount(const char *source, const char *mountpoint, const fm_mount_opts *op
         add_item(rep, 0, "info", "", 0, err[0] ? err : "cannot publish info files");
         if (opt->on_info)
             opt->on_info(err, opt->info_ctx);
+    }
+    if (expose_public(&st, opt, err, errlen) != 0) {
+        teardown(&st, 1, 0, NULL, 0);
+        wipe_secrets(&job);
+        return -1;
     }
     wipe_secrets(&job);
     return 0;
@@ -3492,6 +4192,7 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
         char source[FM_PATH_MAX];
         char md5[33];
         char nbd[64];
+        pid_t nbd_pid;
         char backend[FM_PATH_MAX];
         char open_format[16];
         fm_part_table table;
@@ -3506,6 +4207,7 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
     int nopen = 0;
     int nready = 0;
     int i;
+    int created_parent = 0;
     char msg[256];
 
     memset(&default_opt, 0, sizeof default_opt);
@@ -3517,7 +4219,7 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
     if (!opt)
         opt = &default_opt;
     if (opt->nregions > 0 && opt->only_count > 0) {
-        snprintf(err, errlen, "use either --part or --offset");
+        snprintf(err, errlen, "use either -p/--part or --offset");
         return -1;
     }
     if (rep)
@@ -3534,10 +4236,9 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
         snprintf(err, errlen, "mounting needs root (loop devices and mount)");
         return -1;
     }
-    if (fm_resolve_create(mountpoint, resolved_mp, sizeof resolved_mp) != 0) {
-        snprintf(err, errlen, "cannot resolve mount directory %s", mountpoint);
+    if (resolve_mount_parent(mountpoint, opt->no_fuse, resolved_mp, sizeof resolved_mp, &created_parent, err, errlen) !=
+        0)
         return -1;
-    }
     if (dangerous_mountpoint(resolved_mp) || strncmp(resolved_mp, fm_state_root(), strlen(fm_state_root())) == 0) {
         snprintf(err, errlen, "refusing to mount on %s", resolved_mp);
         return -1;
@@ -3547,7 +4248,7 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
             snprintf(err, errlen, "%s is not a directory", resolved_mp);
             return -1;
         }
-        if (!mount_dir_usable(resolved_mp)) {
+        if (!default_media_parent(resolved_mp) && !mount_dir_usable(resolved_mp)) {
             snprintf(err, errlen, "%s is not empty", resolved_mp);
             return -1;
         }
@@ -3567,8 +4268,12 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
     snprintf(st.mountpoint, sizeof st.mountpoint, "%s", resolved_mp);
     invoking_ids(&st.file_uid, &st.file_gid);
     st.file_mode = 0444;
+    st.nimages = nsources;
+    st.pub_bare = 0;
+    st.created_mp = created_parent;
     if (fm_mkdir_p(st.dir, 0750) != 0) {
         snprintf(err, errlen, "cannot create %s", st.dir);
+        fm_block_restore_rw();
         free(slot);
         return -1;
     }
@@ -3587,18 +4292,24 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
                 opt->on_info(msg, opt->info_ctx);
             continue;
         }
-        if (stat(resolved, &stbuf) != 0 || !S_ISREG(stbuf.st_mode)) {
-            snprintf(msg, sizeof msg, "%s is not an EWF/E01 image", resolved);
+        if (stat(resolved, &stbuf) != 0 || (!S_ISREG(stbuf.st_mode) && !S_ISBLK(stbuf.st_mode))) {
+            snprintf(msg, sizeof msg, "%s is not a readable disk image or block device", resolved);
             add_item(rep, 0, "", "", 0, msg);
             if (opt->on_info)
                 opt->on_info(msg, opt->info_ctx);
             continue;
         }
-        if (fm_detect_format(resolved, format, sizeof format, NULL, err, errlen) != 0 || strcmp(format, "ewf") != 0) {
-            snprintf(msg, sizeof msg, "%s is not an EWF/E01 image", resolved);
+        if (fm_detect_format(resolved, format, sizeof format, NULL, err, errlen) != 0) {
+            snprintf(msg, sizeof msg, "%s cannot be identified: %s", resolved, err[0] ? err : "unknown format");
             add_item(rep, 0, "", "", 0, msg);
             if (opt->on_info)
                 opt->on_info(msg, opt->info_ctx);
+            continue;
+        }
+        if (S_ISBLK(stbuf.st_mode) && fm_block_force_ro(resolved, err, errlen) != 0) {
+            add_item(rep, 0, "", "", 0, err[0] ? err : "block device could not be set read-only");
+            if (opt->on_info)
+                opt->on_info(err, opt->info_ctx);
             continue;
         }
         if (decode_open(resolved, st.dir, opt, &dec, err, errlen) != 0) {
@@ -3609,9 +4320,9 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
             continue;
         }
         md5[0] = '\0';
-        if (fm_image_ewf_md5(dec.img, md5) != 0) {
+        if (fm_image_ewf_md5(dec.img, md5) != 0 && fm_source_md5(resolved, md5, err, errlen) != 0) {
             decode_release(&dec, 0);
-            snprintf(msg, sizeof msg, "%s has no MD5 in its EWF metadata", resolved);
+            snprintf(msg, sizeof msg, "%s has no usable source identifier", resolved);
             add_item(rep, 0, "", "", 0, msg);
             if (opt->on_info)
                 opt->on_info(msg, opt->info_ctx);
@@ -3635,8 +4346,9 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
         snprintf(probe.format, sizeof probe.format, "%s", dec.detected);
         if (dec.note[0])
             snprintf(probe.note, sizeof probe.note, "%s", dec.note);
-        fm_part_scan(fm_image_read_fn, dec.img, probe.size, &probe.table);
+        fm_part_scan_opt(fm_image_read_fn, dec.img, probe.size, &probe.table, opt->scan_step ? opt->scan_step : 512);
         fm_image_ewf_meta(dec.img, probe.ewf_meta, sizeof probe.ewf_meta);
+        write_stem(&st, md5, resolved);
         if (nopen == 0) {
             snprintf(st.source, sizeof st.source, "%s", resolved);
             snprintf(st.format, sizeof st.format, "%s", dec.detected);
@@ -3656,8 +4368,10 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
         snprintf(slot[nopen].note, sizeof slot[0].note, "%s", dec.note);
         snprintf(slot[nopen].format, sizeof slot[0].format, "%s", probe.format);
         snprintf(slot[nopen].ewf_meta, sizeof slot[0].ewf_meta, "%s", probe.ewf_meta);
-        if (dec.nbd_dev[0])
+        if (dec.nbd_dev[0]) {
             snprintf(slot[nopen].nbd, sizeof slot[0].nbd, "%s", dec.nbd_dev);
+            slot[nopen].nbd_pid = dec.nbd_pid;
+        }
         decode_release(&dec, 1);
         if (!slot[nopen].nbd[0]) {
             char nbd_log[FM_PATH_MAX];
@@ -3677,7 +4391,9 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
                 add_item(rep, 0, slot[nopen].md5, "", 0, msg);
                 continue;
             }
-        } else if (remember_nbd(&st, slot[nopen].nbd, 0) != 0) {
+        } else if (remember_nbd(&st, slot[nopen].nbd, slot[nopen].nbd_pid) != 0) {
+            fm_nbd_disconnect(slot[nopen].nbd);
+            kill_pid(slot[nopen].nbd_pid);
             snprintf(msg, sizeof msg, "too many disk devices");
             add_item(rep, 0, slot[nopen].md5, "", 0, msg);
             continue;
@@ -3686,11 +4402,13 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
         nopen++;
     }
     if (nopen == 0) {
-        snprintf(err, errlen, "no EWF/E01 image could be opened");
+        snprintf(err, errlen, "no disk image or block device could be opened");
         teardown(&st, 1, 0, NULL, 0);
         free(slot);
         return -1;
     }
+    st.nimages = nopen;
+    st.pub_bare = 0;
     {
         char md5s[FM_MAX_IMAGES][33];
         char backs[FM_MAX_IMAGES][FM_PATH_MAX];
@@ -3703,7 +4421,7 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
         write_raw_index(&st, md5s, backs, fmts, nopen);
     }
     if (stat(resolved_mp, &stbuf) != 0) {
-        if (mkdir(resolved_mp, 0755) != 0) {
+        if (fm_mkdir_p(resolved_mp, 0755) != 0) {
             snprintf(err, errlen, "cannot create %s: %s", resolved_mp, strerror(errno));
             teardown(&st, 1, 0, NULL, 0);
             free(slot);
@@ -3711,8 +4429,15 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
         }
         st.created_mp = 1;
         (void)chown(resolved_mp, st.file_uid, st.file_gid);
+    } else if (created_parent) {
+        st.created_mp = 1;
+        (void)chown(resolved_mp, st.file_uid, st.file_gid);
     }
-    snprintf(st.fuse_mount, sizeof st.fuse_mount, "%s", st.mountpoint);
+    if (prepare_fuse_view(&st, opt->no_fuse, err, errlen) != 0) {
+        teardown(&st, 1, 0, NULL, 0);
+        free(slot);
+        return -1;
+    }
     state_save(&st);
     if (!opt->no_fuse && start_fuse(&st, err, errlen) != 0) {
         teardown(&st, 1, 0, NULL, 0);
@@ -3795,6 +4520,12 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
             err[0] = '\0';
         }
     }
+    if (expose_public(&st, opt, err, errlen) != 0) {
+        teardown(&st, 1, 0, NULL, 0);
+        wipe_secrets(&job);
+        free(slot);
+        return -1;
+    }
     wipe_secrets(&job);
     free(slot);
     return 0;
@@ -3830,7 +4561,10 @@ int fm_sessions(fm_session_info *out, int max)
             continue;
         snprintf(out[n].id, sizeof out[n].id, "%s", st.id);
         snprintf(out[n].source, sizeof out[n].source, "%s", st.source);
-        snprintf(out[n].mountpoint, sizeof out[n].mountpoint, "%s", st.mountpoint);
+        if (st.npubs > 0)
+            snprintf(out[n].mountpoint, sizeof out[n].mountpoint, "%s", st.pubs[0]);
+        else
+            snprintf(out[n].mountpoint, sizeof out[n].mountpoint, "%s", st.mountpoint);
         snprintf(out[n].format, sizeof out[n].format, "%s", st.format);
         n++;
     }
@@ -3841,10 +4575,11 @@ int fm_sessions(fm_session_info *out, int max)
 int fm_doctor(void)
 {
     static const char *cmds[] = {"losetup", "blkid", "mount", "umount", "fusermount3", "dmsetup",
-                                 "qemu-nbd", "apfs-fuse", "cryptsetup", "lvm", "mdadm", "ldmtool", "dislocker",
-                                 "affuse", "bsdtar", "7z", "unrar", NULL};
-    static const char *fss[] = {"ext4", "xfs", "btrfs", "vfat", "exfat", "ntfs3", "hfsplus",
-                                "f2fs", "iso9660", "udf", "squashfs", "jfs", "nilfs2", NULL};
+                                 "qemu-nbd", "cryptsetup", "lvm", "mdadm", "ldmtool", "dislocker",
+                                 "affuse", "bsdtar", "7z", "unrar", "bzip2", "xz", "zstd", "lz4", NULL};
+    static const char *readers[] = {"ext2", "ext3", "ext4", "ntfs", "apfs", "vfat", "exfat",
+                                    "iso9660", "xfs", "f2fs", "jfs", "squashfs", "minix",
+                                    "btrfs", "zfs", NULL};
     int i;
 
     printf("fallbackmounter %s\n", FM_VERSION);
@@ -3853,8 +4588,8 @@ int fm_doctor(void)
     printf("commands:\n");
     for (i = 0; cmds[i]; i++)
         printf("  %-14s %s\n", cmds[i], fm_have_cmd(cmds[i]) ? "found" : "missing");
-    printf("kernel filesystem modules (not used to serve volume contents):\n");
-    for (i = 0; fss[i]; i++)
-        printf("  %-14s %s\n", fss[i], fm_fs_listed(fss[i]) ? "yes" : "not loaded");
+    printf("in-tree filesystem readers:\n");
+    for (i = 0; readers[i]; i++)
+        printf("  %-14s %s\n", readers[i], fm_volfs_supports(readers[i]) ? "yes" : "no");
     return 0;
 }

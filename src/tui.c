@@ -1349,19 +1349,18 @@ static int wizard(void)
 {
     char source[FM_PATH_MAX];
     char mp[FM_PATH_MAX];
+    char pass[256];
+    char view[80];
     char status[FM_ERR_MAX];
     char note[80];
     char probed[FM_PATH_MAX];
     fm_probe_info probe;
     struct path_ed source_ed;
     struct path_ed mp_ed;
+    struct path_ed pass_ed;
+    struct path_ed view_ed;
     int checked[FM_PART_MAX];
     int have_probe = 0;
-    int lvm = 1;
-    int raid = 1;
-    int ldm = 1;
-    int luks = 1;
-    int bitlocker = 1;
     int cursor = 0;
     int scroll = 0;
     int i;
@@ -1369,11 +1368,15 @@ static int wizard(void)
     snprintf(source, sizeof source, "%s", g_image);
     note[0] = '\0';
     probed[0] = '\0';
-    snprintf(mp, sizeof mp, "/mnt/evidence");
+    mp[0] = '\0';
+    pass[0] = '\0';
+    view[0] = '\0';
     status[0] = '\0';
     memset(&probe, 0, sizeof probe);
     memset(&source_ed, 0, sizeof source_ed);
     memset(&mp_ed, 0, sizeof mp_ed);
+    memset(&pass_ed, 0, sizeof pass_ed);
+    memset(&view_ed, 0, sizeof view_ed);
     source_ed.cursor = strlen(source);
     mp_ed.cursor = strlen(mp);
     memset(checked, 0, sizeof checked);
@@ -1409,19 +1412,10 @@ static int wizard(void)
         rows[nrows].kind = 21;
         rows[nrows].part = -1;
         nrows++;
-        rows[nrows].kind = 2;
+        rows[nrows].kind = 22;
         rows[nrows].part = -1;
         nrows++;
-        rows[nrows].kind = 9;
-        rows[nrows].part = -1;
-        nrows++;
-        rows[nrows].kind = 10;
-        rows[nrows].part = -1;
-        nrows++;
-        rows[nrows].kind = 3;
-        rows[nrows].part = -1;
-        nrows++;
-        rows[nrows].kind = 4;
+        rows[nrows].kind = 23;
         rows[nrows].part = -1;
         nrows++;
         if (have_probe) {
@@ -1467,26 +1461,20 @@ static int wizard(void)
                 draw_btn_row("Browse", sel, i);
                 continue;
             case 1:
-                draw_field("Mount directory", mp, sel ? mp_ed.cursor : strlen(mp), sel, i, 1, sel ? &edit_y : NULL,
-                           sel ? &edit_col : NULL, sel ? &shown_skip : NULL, sel ? &shown_val : NULL);
+                draw_field("Mount directory", mp[0] ? mp : "/run/media", sel ? mp_ed.cursor : strlen(mp), sel, i, 1,
+                           sel ? &edit_y : NULL, sel ? &edit_col : NULL, sel ? &shown_skip : NULL,
+                           sel ? &shown_val : NULL);
                 continue;
             case 21:
                 draw_btn_row("Browse", sel, i);
                 continue;
-            case 2:
-                draw_field("Activate LVM", lvm ? "yes" : "no", 0, sel, i, 0, NULL, NULL, NULL, NULL);
+            case 22:
+                draw_field("Passphrase", pass, sel ? pass_ed.cursor : strlen(pass), sel, i, 0, sel ? &edit_y : NULL,
+                           sel ? &edit_col : NULL, sel ? &shown_skip : NULL, sel ? &shown_val : NULL);
                 continue;
-            case 9:
-                draw_field("Assemble RAID", raid ? "yes" : "no", 0, sel, i, 0, NULL, NULL, NULL, NULL);
-                continue;
-            case 10:
-                draw_field("Assemble LDM", ldm ? "yes" : "no", 0, sel, i, 0, NULL, NULL, NULL, NULL);
-                continue;
-            case 3:
-                draw_field("Open LUKS", luks ? "yes" : "no", 0, sel, i, 0, NULL, NULL, NULL, NULL);
-                continue;
-            case 4:
-                draw_field("Open BitLocker", bitlocker ? "yes" : "no", 0, sel, i, 0, NULL, NULL, NULL, NULL);
+            case 23:
+                draw_field("Volume name", view, sel ? view_ed.cursor : strlen(view), sel, i, 0, sel ? &edit_y : NULL,
+                           sel ? &edit_col : NULL, sel ? &shown_skip : NULL, sel ? &shown_val : NULL);
                 continue;
             case 6:
                 p = &probe.table.parts[rows[i].part];
@@ -1510,7 +1498,7 @@ static int wizard(void)
             draw_text(note, 0, C_WARN);
         else if (status[0])
             draw_text(status, 0, C_WARN);
-        if (rows[cursor].kind == 0 || rows[cursor].kind == 1)
+        if (rows[cursor].kind == 0 || rows[cursor].kind == 1 || rows[cursor].kind == 22 || rows[cursor].kind == 23)
             draw_text(" Tab completes, then the next field    Up and down move    [ Browse ] lists paths", 0, NULL);
         else
             draw_text(" Arrows  Tab  Shift+Tab    Enter confirms    Space toggles    Esc back", 0, NULL);
@@ -1538,9 +1526,9 @@ static int wizard(void)
             if (id < 0 || id >= nrows)
                 continue;
             kind = rows[id].kind;
-            if ((kind == 0 || kind == 1) && id == cursor) {
-                struct path_ed *ed = kind == 0 ? &source_ed : &mp_ed;
-                const char *field = kind == 0 ? source : mp;
+            if ((kind == 0 || kind == 1 || kind == 22 || kind == 23) && id == cursor) {
+                struct path_ed *ed = kind == 0 ? &source_ed : kind == 1 ? &mp_ed : kind == 22 ? &pass_ed : &view_ed;
+                const char *field = kind == 0 ? source : kind == 1 ? mp : kind == 22 ? pass : view;
                 int rel = g_mouse_x - (int)shown_val;
                 size_t pos;
                 if (rel < 0)
@@ -1552,7 +1540,7 @@ static int wizard(void)
                 ed->cycling = 0;
                 continue;
             }
-            if ((kind == 0 || kind == 1) && id != cursor) {
+            if ((kind == 0 || kind == 1 || kind == 22 || kind == 23) && id != cursor) {
                 if (rows[cursor].kind == 0 && strcmp(source, probed) != 0) {
                     tui_probe_source(source, &probe, &have_probe, checked, status, sizeof status);
                     snprintf(probed, sizeof probed, "%s", source);
@@ -1560,7 +1548,7 @@ static int wizard(void)
                 cursor = id;
                 continue;
             }
-            if (kind == 2 || kind == 9 || kind == 10 || kind == 3 || kind == 4 || kind == 6) {
+            if (kind == 6) {
                 cursor = id;
                 key = ' ';
             } else if (id == cursor) {
@@ -1597,17 +1585,20 @@ static int wizard(void)
             }
             continue;
         }
-        if (rows[cursor].kind == 0 || rows[cursor].kind == 1) {
-            struct path_ed *ed = rows[cursor].kind == 0 ? &source_ed : &mp_ed;
-            char *field = rows[cursor].kind == 0 ? source : mp;
-            int act = path_key(field, FM_PATH_MAX, ed, key, note, sizeof note);
+        if (rows[cursor].kind == 0 || rows[cursor].kind == 1 || rows[cursor].kind == 22 || rows[cursor].kind == 23) {
+            int kind = rows[cursor].kind;
+            struct path_ed *ed = kind == 0 ? &source_ed : kind == 1 ? &mp_ed : kind == 22 ? &pass_ed : &view_ed;
+            char *field = kind == 0 ? source : kind == 1 ? mp : kind == 22 ? pass : view;
+            size_t flen = kind == 22 ? sizeof pass : kind == 23 ? sizeof view : FM_PATH_MAX;
+            int act = path_key(field, flen, ed, key, note, sizeof note);
             if (act == PE_CANCEL) {
                 remember_image(source);
                 return 0;
             }
             if (act == PE_BROWSE) {
                 int want_dir = rows[cursor].kind == 1;
-                if (browse_into(field, FM_PATH_MAX, ed, want_dir) == 0) {
+                if (rows[cursor].kind != 22 && rows[cursor].kind != 23 &&
+                    browse_into(field, FM_PATH_MAX, ed, want_dir) == 0) {
                     note[0] = '\0';
                     if (!want_dir) {
                         tui_probe_source(source, &probe, &have_probe, checked, status, sizeof status);
@@ -1655,17 +1646,7 @@ static int wizard(void)
                 cursor++;
         } else if (key == ' ') {
             int kind = rows[cursor].kind;
-            if (kind == 2)
-                lvm = !lvm;
-            else if (kind == 9)
-                raid = !raid;
-            else if (kind == 10)
-                ldm = !ldm;
-            else if (kind == 3)
-                luks = !luks;
-            else if (kind == 4)
-                bitlocker = !bitlocker;
-            else if (kind == 6)
+            if (kind == 6)
                 checked[rows[cursor].part] = !checked[rows[cursor].part];
         } else if (key == 'b' || key == '\n' || key == '\r') {
             int kind = rows[cursor].kind;
@@ -1680,30 +1661,41 @@ static int wizard(void)
                 char partno[FM_PART_MAX][16];
                 int n = 0;
                 int p;
-                if (!source[0] || !mp[0]) {
-                    snprintf(status, sizeof status, "choose a source and a mount directory");
+                if (!source[0]) {
+                    snprintf(status, sizeof status, "choose a source");
                     continue;
                 }
                 args[n++] = "mount";
-                if (!lvm)
-                    args[n++] = "--no-lvm";
-                if (!raid)
-                    args[n++] = "--no-raid";
-                if (!ldm)
-                    args[n++] = "--no-ldm";
-                if (!luks)
-                    args[n++] = "--no-luks";
-                if (!bitlocker)
-                    args[n++] = "--no-bitlocker";
-                for (p = 0; have_probe && p < probe.table.nparts && p < FM_PART_MAX; p++) {
-                    if (!checked[p])
+                {
+                    int any = 0;
+                    for (p = 0; have_probe && p < probe.table.nparts && p < FM_PART_MAX; p++) {
+                        if (!checked[p])
+                            continue;
+                        any = 1;
+                        snprintf(partno[p], sizeof partno[p], "p%d,auto", probe.table.parts[p].number);
+                        args[n++] = "-p";
+                        args[n++] = partno[p];
+                    }
+                    if (have_probe && !any) {
+                        snprintf(status, sizeof status, "select at least one partition");
                         continue;
-                    snprintf(partno[p], sizeof partno[p], "%d", probe.table.parts[p].number);
-                    args[n++] = "--part";
-                    args[n++] = partno[p];
+                    }
+                }
+                if (pass[0]) {
+                    args[n++] = "--passphrase";
+                    args[n++] = pass;
+                }
+                if (view[0]) {
+                    args[n++] = "--apfs-volume";
+                    args[n++] = view;
+                    args[n++] = "--btrfs-subvol";
+                    args[n++] = view;
+                    args[n++] = "--zfs-dataset";
+                    args[n++] = view;
                 }
                 args[n++] = source;
-                args[n++] = mp;
+                if (mp[0])
+                    args[n++] = mp;
                 args[n] = NULL;
                 launch_root(args);
                 remember_image(source);
@@ -2122,127 +2114,27 @@ static int sessions_screen(void)
     }
 }
 
-typedef struct {
-    struct timespec start;
-    struct timespec drawn;
-    int spin;
-    char warn[160];
-    const char *source;
-    const char *dest;
-} tui_progress;
-
-static void tui_on_info(const char *line, void *ctx)
-{
-    tui_progress *prog = ctx;
-    if (!prog || !line)
-        return;
-    snprintf(prog->warn, sizeof prog->warn, "%s", line);
-}
-
-static void tui_on_progress(const fm_carve_progress *st, void *ctx)
-{
-    tui_progress *prog = ctx;
-    struct timespec now;
-    char line[128];
-    char shown[160];
-    char path[FM_PATH_MAX + 24];
-    double elapsed;
-    double since;
-    int finished;
-    fd_set fds;
-    struct timeval tv;
-    unsigned char junk[256];
-    FD_ZERO(&fds);
-    FD_SET(STDIN_FILENO, &fds);
-    tv.tv_sec = 0;
-    tv.tv_usec = 0;
-    if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) > 0)
-        while (read(STDIN_FILENO, junk, sizeof junk) > 0) {
-            FD_ZERO(&fds);
-            FD_SET(STDIN_FILENO, &fds);
-            tv.tv_sec = 0;
-            tv.tv_usec = 0;
-            if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) <= 0)
-                break;
-        }
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    finished = st && st->total > 0 && st->done >= st->total;
-    if (st && st->done == 0)
-        prog->start = now;
-    if (prog->drawn.tv_sec != 0 || prog->drawn.tv_nsec != 0) {
-        since = (double)(now.tv_sec - prog->drawn.tv_sec) +
-                (double)(now.tv_nsec - prog->drawn.tv_nsec) / 1000000000.0;
-        if (!finished && since < 1.0)
-            return;
-    }
-    elapsed = (double)(now.tv_sec - prog->start.tv_sec) + (double)(now.tv_nsec - prog->start.tv_nsec) / 1000000000.0;
-    fm_carve_status(line, sizeof line, st, elapsed);
-    snprintf(shown, sizeof shown, "%s %c", line, "|/-\\"[prog->spin & 3]);
-    prog->spin++;
-    prog->drawn = now;
-    draw_begin();
-    draw_text(" Carve files", 0, C_TITLE);
-    snprintf(path, sizeof path, " %s", prog->source);
-    draw_text(path, 0, NULL);
-    snprintf(path, sizeof path, " %s", prog->dest);
-    draw_text(path, 0, NULL);
-    draw_text("", 0, NULL);
-    draw_text(shown, 0, C_MARK);
-    if (st->phase != 0) {
-        snprintf(path, sizeof path, " %d file%s written", st->files, st->files == 1 ? "" : "s");
-        draw_text(path, 0, NULL);
-    }
-    if (prog->warn[0])
-        draw_text(prog->warn, 0, NULL);
-    draw_end();
-}
-
-static void carve_result(const char *dest, const fm_carve_report *rep, const char *err)
-{
-    char line[FM_PATH_MAX + 64];
-    for (;;) {
-        int key;
-        draw_begin();
-        draw_text(" Carve files", 0, C_TITLE);
-        draw_text("", 0, NULL);
-        if (err && err[0]) {
-            snprintf(line, sizeof line, " %s", err);
-            draw_text(line, 0, C_ERR);
-        } else {
-            snprintf(line, sizeof line, " %d file%s written to %s", rep->files, rep->files == 1 ? "" : "s", dest);
-            draw_text(line, 0, C_OK);
-            snprintf(line, sizeof line, " PRONOM %s, %d patterns", rep->version[0] ? rep->version : "?", rep->patterns);
-            draw_text(line, 0, NULL);
-            snprintf(line, sizeof line, " manifest %s/manifest.tsv", dest);
-            draw_text(line, 0, NULL);
-            if (rep->truncated)
-                draw_text(" stopped after 200000 matches", 0, C_WARN);
-        }
-        draw_text("", 0, NULL);
-        draw_btn_row("Back", 1, 0);
-        draw_end();
-        key = read_key();
-        if (key == '\n' || key == '\r' || key == 'q' || key == 0x1b || key < 0 || mouse_clicked(key))
-            return;
-    }
-}
-
 static int export_screen(void)
 {
     char source[FM_PATH_MAX];
     char dest[FM_PATH_MAX];
+    char pass[256];
     char status[FM_ERR_MAX];
     char note[80];
     struct path_ed source_ed;
     struct path_ed dest_ed;
+    struct path_ed pass_ed;
     int cursor = 0;
+    int carve = 0;
 
     snprintf(source, sizeof source, "%s", g_image);
     dest[0] = '\0';
+    pass[0] = '\0';
     status[0] = '\0';
     note[0] = '\0';
     memset(&source_ed, 0, sizeof source_ed);
     memset(&dest_ed, 0, sizeof dest_ed);
+    memset(&pass_ed, 0, sizeof pass_ed);
     source_ed.cursor = strlen(source);
     for (;;) {
         int key;
@@ -2250,10 +2142,10 @@ static int export_screen(void)
         size_t edit_col = 1;
         size_t shown_skip = 0;
         size_t shown_val = 1;
-        int on_path = cursor == 0 || cursor == 2;
+        int on_path = cursor == 0 || cursor == 2 || cursor == 4;
         draw_begin();
         draw_text(" Export files", 1, NULL);
-        draw_text(" Copies each volume into the directory. Nothing stays mounted.", 0, NULL);
+        draw_text(" Copies each volume, including shadow copies, and carves the image.", 0, NULL);
         draw_text("", 0, NULL);
         draw_field("Source", source, cursor == 0 ? source_ed.cursor : strlen(source), cursor == 0, 0, 1, &edit_y,
                    &edit_col, &shown_skip, &shown_val);
@@ -2261,8 +2153,12 @@ static int export_screen(void)
         draw_field("Destination", dest, cursor == 2 ? dest_ed.cursor : strlen(dest), cursor == 2, 2, 1, &edit_y,
                    &edit_col, &shown_skip, &shown_val);
         draw_btn_row("Browse", cursor == 3, 3);
-        draw_btn_row("Export", cursor == 4, 4);
-        draw_btn_row("Back", cursor == 5, 5);
+        draw_field("Passphrase", pass, cursor == 4 ? pass_ed.cursor : strlen(pass), cursor == 4, 4, 0, &edit_y,
+                   &edit_col, &shown_skip, &shown_val);
+        draw_btn_row(carve == 1 ? "Carving: files only" : carve == 2 ? "Carving: carve only" : "Carving: files and carve",
+                     cursor == 5, 5);
+        draw_btn_row("Export", cursor == 6, 6);
+        draw_btn_row("Back", cursor == 7, 7);
         if (note[0])
             draw_text(note, 0, C_WARN);
         else if (status[0])
@@ -2283,8 +2179,8 @@ static int export_screen(void)
         if (key == KEY_MOUSE && g_mouse_button == 0 && on_path) {
             int id = hit_at(g_mouse_x, g_mouse_y);
             if (id == cursor) {
-                struct path_ed *ed = cursor == 0 ? &source_ed : &dest_ed;
-                const char *field = cursor == 0 ? source : dest;
+                struct path_ed *ed = cursor == 0 ? &source_ed : cursor == 2 ? &dest_ed : &pass_ed;
+                const char *field = cursor == 0 ? source : cursor == 2 ? dest : pass;
                 int rel = g_mouse_x - (int)shown_val;
                 size_t pos;
                 if (rel < 0)
@@ -2298,7 +2194,7 @@ static int export_screen(void)
             }
         }
         {
-            int acted = mouse_adjust(key, &cursor, 6);
+            int acted = mouse_adjust(key, &cursor, 8);
             if (acted == 1)
                 continue;
             if (acted == 2 && !on_path)
@@ -2307,15 +2203,16 @@ static int export_screen(void)
                 continue;
         }
         if (on_path) {
-            struct path_ed *ed = cursor == 0 ? &source_ed : &dest_ed;
-            char *field = cursor == 0 ? source : dest;
-            int act = path_key(field, FM_PATH_MAX, ed, key, note, sizeof note);
+            struct path_ed *ed = cursor == 0 ? &source_ed : cursor == 2 ? &dest_ed : &pass_ed;
+            char *field = cursor == 0 ? source : cursor == 2 ? dest : pass;
+            size_t flen = cursor == 4 ? sizeof pass : FM_PATH_MAX;
+            int act = path_key(field, flen, ed, key, note, sizeof note);
             if (act == PE_CANCEL) {
                 remember_image(source);
                 return 0;
             }
             if (act == PE_BROWSE) {
-                if (browse_into(field, FM_PATH_MAX, ed, cursor == 2) == 0) {
+                if (cursor != 4 && browse_into(field, FM_PATH_MAX, ed, cursor == 2) == 0) {
                     note[0] = '\0';
                     status[0] = '\0';
                 }
@@ -2325,7 +2222,7 @@ static int export_screen(void)
                 continue;
             if (act == PE_PREV && cursor > 0)
                 cursor--;
-            else if ((act == PE_NEXT || act == PE_ACCEPT) && cursor + 1 < 6)
+            else if ((act == PE_NEXT || act == PE_ACCEPT) && cursor + 1 < 8)
                 cursor++;
             continue;
         }
@@ -2338,7 +2235,7 @@ static int export_screen(void)
             }
             if ((key == KEY_UP || key == 'k' || key == KEY_BTAB) && cursor > 0)
                 cursor--;
-            else if ((key == KEY_DOWN || key == 'j' || key == '\t') && cursor + 1 < 6)
+            else if ((key == KEY_DOWN || key == 'j' || key == '\t') && cursor + 1 < 8)
                 cursor++;
             else if (key == '\n' || key == '\r' || key == 2) {
                 if (browse_into(field, FM_PATH_MAX, ed, cursor == 3) == 0) {
@@ -2356,201 +2253,39 @@ static int export_screen(void)
             if (cursor > 0)
                 cursor--;
         } else if (key == KEY_DOWN || key == 'j' || key == '\t') {
-            if (cursor + 1 < 6)
+            if (cursor + 1 < 8)
                 cursor++;
         } else if (key == '\n' || key == '\r') {
-            if (cursor == 5) {
+            if (cursor == 7) {
                 remember_image(source);
                 return 0;
             }
-            if (cursor == 4) {
+            if (cursor == 5) {
+                carve = (carve + 1) % 3;
+                continue;
+            }
+            if (cursor == 6) {
                 if (!source[0] || !dest[0]) {
                     snprintf(status, sizeof status, "choose an image and a destination directory");
                     continue;
                 }
                 {
-                    const char *args[4];
-                    args[0] = "export";
-                    args[1] = source;
-                    args[2] = dest;
-                    args[3] = NULL;
+                    const char *args[8];
+                    int n = 0;
+                    args[n++] = "export";
+                    if (pass[0]) {
+                        args[n++] = "--passphrase";
+                        args[n++] = pass;
+                    }
+                    if (carve == 1)
+                        args[n++] = "--no-carving";
+                    else if (carve == 2)
+                        args[n++] = "--carving-only";
+                    args[n++] = source;
+                    args[n++] = dest;
+                    args[n] = NULL;
                     launch_root(args);
                 }
-                remember_image(source);
-                return 0;
-            }
-        }
-    }
-}
-
-static int carve_screen(void)
-{
-    char source[FM_PATH_MAX];
-    char dest[FM_PATH_MAX];
-    char status[FM_ERR_MAX];
-    char note[80];
-    struct path_ed source_ed;
-    struct path_ed dest_ed;
-    int cursor = 0;
-
-    snprintf(source, sizeof source, "%s", g_image);
-    dest[0] = '\0';
-    status[0] = '\0';
-    note[0] = '\0';
-    memset(&source_ed, 0, sizeof source_ed);
-    memset(&dest_ed, 0, sizeof dest_ed);
-    source_ed.cursor = strlen(source);
-    for (;;) {
-        int key;
-        int edit_y = 0;
-        size_t edit_col = 1;
-        size_t shown_skip = 0;
-        size_t shown_val = 1;
-        int on_path = cursor == 0 || cursor == 2;
-        draw_begin();
-        draw_text(" Carve files", 1, NULL);
-        draw_text(" PRONOM signatures. The image is only read. The directory must be empty.", 0, NULL);
-        draw_text("", 0, NULL);
-        draw_field("Source", source, cursor == 0 ? source_ed.cursor : strlen(source), cursor == 0, 0, 1, &edit_y,
-                   &edit_col, &shown_skip, &shown_val);
-        draw_btn_row("Browse", cursor == 1, 1);
-        draw_field("Destination", dest, cursor == 2 ? dest_ed.cursor : strlen(dest), cursor == 2, 2, 1, &edit_y,
-                   &edit_col, &shown_skip, &shown_val);
-        draw_btn_row("Browse", cursor == 3, 3);
-        draw_btn_row("Carve", cursor == 4, 4);
-        draw_btn_row("Back", cursor == 5, 5);
-        if (note[0])
-            draw_text(note, 0, C_WARN);
-        else if (status[0])
-            draw_text(status, 0, C_WARN);
-        draw_text("", 0, NULL);
-        if (on_path)
-            draw_text(" Tab completes, then the next field    Up and down move    [ Browse ] lists paths", 0, NULL);
-        else
-            draw_text(" Arrows  Tab  Shift+Tab    Enter confirms    Esc back", 0, NULL);
-        draw_end();
-        if (on_path && edit_y > 0)
-            place_path_cursor(edit_y, edit_col);
-        key = read_key();
-        if (key < 0) {
-            remember_image(source);
-            return 0;
-        }
-        if (key == KEY_MOUSE && g_mouse_button == 0 && on_path) {
-            int id = hit_at(g_mouse_x, g_mouse_y);
-            if (id == cursor) {
-                struct path_ed *ed = cursor == 0 ? &source_ed : &dest_ed;
-                const char *field = cursor == 0 ? source : dest;
-                int rel = g_mouse_x - (int)shown_val;
-                size_t pos;
-                if (rel < 0)
-                    rel = 0;
-                pos = shown_skip + (size_t)rel;
-                if (pos > strlen(field))
-                    pos = strlen(field);
-                ed->cursor = pos;
-                ed->cycling = 0;
-                continue;
-            }
-        }
-        {
-            int acted = mouse_adjust(key, &cursor, 6);
-            if (acted == 1)
-                continue;
-            if (acted == 2 && !on_path)
-                key = '\n';
-            else if (acted == 2)
-                continue;
-        }
-        if (on_path) {
-            struct path_ed *ed = cursor == 0 ? &source_ed : &dest_ed;
-            char *field = cursor == 0 ? source : dest;
-            int act = path_key(field, FM_PATH_MAX, ed, key, note, sizeof note);
-            if (act == PE_CANCEL) {
-                remember_image(source);
-                return 0;
-            }
-            if (act == PE_BROWSE) {
-                if (browse_into(field, FM_PATH_MAX, ed, cursor == 2) == 0) {
-                    note[0] = '\0';
-                    status[0] = '\0';
-                }
-                continue;
-            }
-            if (act == PE_STAY)
-                continue;
-            if (act == PE_PREV && cursor > 0)
-                cursor--;
-            else if ((act == PE_NEXT || act == PE_ACCEPT) && cursor + 1 < 6)
-                cursor++;
-            continue;
-        }
-        if (cursor == 1 || cursor == 3) {
-            struct path_ed *ed = cursor == 1 ? &source_ed : &dest_ed;
-            char *field = cursor == 1 ? source : dest;
-            if (key == 'q' || key == 0x1b) {
-                remember_image(source);
-                return 0;
-            }
-            if ((key == KEY_UP || key == 'k' || key == KEY_BTAB) && cursor > 0)
-                cursor--;
-            else if ((key == KEY_DOWN || key == 'j' || key == '\t') && cursor + 1 < 6)
-                cursor++;
-            else if (key == '\n' || key == '\r' || key == 2) {
-                if (browse_into(field, FM_PATH_MAX, ed, cursor == 3) == 0) {
-                    note[0] = '\0';
-                    status[0] = '\0';
-                }
-            }
-            continue;
-        }
-        if (key == 'q' || key == 0x1b) {
-            remember_image(source);
-            return 0;
-        }
-        if (key == KEY_UP || key == 'k' || key == KEY_BTAB) {
-            if (cursor > 0)
-                cursor--;
-        } else if (key == KEY_DOWN || key == 'j' || key == '\t') {
-            if (cursor + 1 < 6)
-                cursor++;
-        } else if (key == '\n' || key == '\r') {
-            if (cursor == 5) {
-                remember_image(source);
-                return 0;
-            }
-            if (cursor == 4) {
-                fm_carve_report rep;
-                tui_progress prog;
-                char err[FM_ERR_MAX];
-                if (!source[0] || !dest[0]) {
-                    snprintf(status, sizeof status, "choose an image and a destination directory");
-                    continue;
-                }
-                if (access(source, R_OK) != 0) {
-                    const char *args[4];
-                    args[0] = "carve";
-                    args[1] = dest;
-                    args[2] = source;
-                    args[3] = NULL;
-                    launch_root(args);
-                    remember_image(source);
-                    return 0;
-                }
-                fm_mount_opts opt;
-                memset(&rep, 0, sizeof rep);
-                memset(&prog, 0, sizeof prog);
-                memset(&opt, 0, sizeof opt);
-                prog.source = source;
-                prog.dest = dest;
-                clock_gettime(CLOCK_MONOTONIC, &prog.start);
-                opt.on_info = tui_on_info;
-                opt.info_ctx = &prog;
-                err[0] = '\0';
-                if (fm_carve(source, dest, NULL, NULL, tui_on_progress, &prog, &rep, &opt, err, sizeof err) != 0)
-                    carve_result(dest, &rep, err[0] ? err : "carve failed");
-                else
-                    carve_result(dest, &rep, NULL);
                 remember_image(source);
                 return 0;
             }
@@ -2564,21 +2299,26 @@ static void help_screen(void)
     draw_begin();
     draw_text(" FallbackMounter", 0, C_TITLE);
     draw_text(" ", 0, NULL);
-    draw_text(" Each image is published as one immutable file named MD5.raw.", 0, NULL);
-    draw_text(" Partitions are mounted read-only beside it as p1, p2, ...", 0, NULL);
-    draw_text(" NTFS shadow copies are rebuilt beside it as p1s1, p1s2, ...", 0, NULL);
-    draw_text(" Linux RAID members are assembled read-only as md0, md1, ...", 0, NULL);
+    draw_text(" Each partition is mounted read-only on its own mount point.", 0, NULL);
+    draw_text(" fallbackmounter mount IMAGE uses /run/media/<name>p1, p2, ...", 0, NULL);
+    draw_text(" fallbackmounter mount IMAGE DIR uses DIR/<name>p1, DIR/<name>p2, ...", 0, NULL);
+    draw_text(" fallbackmounter mount -p p1,ntfs IMAGE mounts that partition as NTFS.", 0, NULL);
+    draw_text(" fallbackmounter mount -p p1,auto IMAGE mounts only that partition.", 0, NULL);
+    draw_text(" fallbackmounter mount -m IMAGE IMAGE mounts several images as one session.", 0, NULL);
+    draw_text(" NTFS shadow copies are rebuilt as p1s1, p1s2, ...", 0, NULL);
+    draw_text(" Linux RAID and LVM are assembled across every image in a -m session.", 0, NULL);
     draw_text(" Windows dynamic disks are assembled read-only as ldm0, ldm1, ...", 0, NULL);
     draw_text(" Storage Spaces pools are identified and left unassembled.", 0, NULL);
     draw_text(" probe shows the assumed structure and can save it as text, JSON, or password hashes.", 0, NULL);
-    draw_text(" MD5.raw, the partition directories, and the info files exist only while mounted.", 0, NULL);
-    draw_text(" umount leaves the directory empty.", 0, NULL);
+    draw_text(" The volume mounts exist only while the image is mounted.", 0, NULL);
+    draw_text(" umount removes those mounts.", 0, NULL);
     draw_text(" Mount, export, and unmount use sudo, and ask only when sudo needs a password.", 0, NULL);
     draw_text(" export IMAGE... TARGETDIR copies volumes into MD5_content_p1 and MD5_meta_p1.", 0, NULL);
     draw_text(" Archives and virtual disks in that copy are opened beside the file as NAME.content.", 0, NULL);
     draw_text(" File metadata includes the original path, type, MD5, and SHA1.", 0, NULL);
-    draw_text(" Carved files go into MD5_content_carved. JSON metadata goes into MD5_meta_carved.", 0, NULL);
-    draw_text(" carve DIRECTORY IMAGE extracts files by PRONOM signatures.", 0, NULL);
+    draw_text(" Export carves the image, each partition, and unknown container files.", 0, NULL);
+    draw_text(" --no-carving skips carving. --carving-only carves without copying files.", 0, NULL);
+    draw_text(" Mount and export take --passphrase and --pass-list.", 0, NULL);
     draw_text(" Journal replay is disabled, so the image is not modified.", 0, NULL);
     draw_text(" There is no write-overlay cache.", 0, NULL);
     draw_text(" ", 0, NULL);
@@ -2586,8 +2326,8 @@ static void help_screen(void)
     draw_text(" qcow, vmdk, vdi, vhd, vhdx, qed, parallels, bochs and dmg use qemu-nbd.", 0, NULL);
     draw_text(" zip, tar, rar, 7z, gzip, bzip2, xz, zstd and lz4 can be the source.", 0, NULL);
     draw_text(" An encrypted archive uses --passphrase or --pass-list.", 0, NULL);
-    draw_text(" AFF uses affuse when it is installed. APFS uses apfs-fuse when it is installed.", 0, NULL);
-    draw_text(" NTFS is read with libntfs-3g. ext2, ext3 and ext4 are read with libext2fs.", 0, NULL);
+    draw_text(" AFF uses affuse when it is installed.", 0, NULL);
+    draw_text(" Filesystems are read by this program. Kernel filesystem drivers are not used.", 0, NULL);
     draw_text(" ", 0, NULL);
     draw_text(" A path field is the first control. Tab completes it, then moves on.", 0, NULL);
     draw_text(" [ Browse ] opens the arrow-key list. Buttons are [ Label ].", 0, NULL);
@@ -2605,9 +2345,9 @@ static void help_screen(void)
 int fm_tui_main(void)
 {
     int cursor = 0;
-    const char *items[] = {"Mount an image", "Probe an image", "Export files", "Carve files",
+    const char *items[] = {"Mount an image", "Probe an image", "Export files",
                            "Sessions",      "Help",           "Quit"};
-    int nitems = 7;
+    int nitems = 6;
     struct sigaction sa;
 
     g_color = getenv("NO_COLOR") == NULL && isatty(STDOUT_FILENO);
@@ -2659,10 +2399,8 @@ int fm_tui_main(void)
             else if (cursor == 2)
                 export_screen();
             else if (cursor == 3)
-                carve_screen();
-            else if (cursor == 4)
                 sessions_screen();
-            else if (cursor == 5)
+            else if (cursor == 4)
                 help_screen();
             else {
                 tui_leave();

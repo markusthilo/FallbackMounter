@@ -1,3 +1,4 @@
+#include "internal.h"
 #include "volfs.h"
 
 #include <errno.h>
@@ -67,6 +68,8 @@ void fm_iso_meta(void *priv, const char *path, FILE *fp);
 
 const char **fm_zfs_names(void);
 void *fm_zfs_open(const char *dev, char *err, size_t errlen);
+void *fm_zfs_open_named(const char *dev, const char *view, char *err, size_t errlen);
+int fm_zfs_list(const char *dev, char names[][80], int max);
 void fm_zfs_close(void *priv);
 int fm_zfs_getattr(void *priv, const char *path, struct stat *st);
 int fm_zfs_readdir(void *priv, const char *path, int (*cb)(void *, const char *), void *user);
@@ -77,6 +80,8 @@ void fm_zfs_release(void *priv, uint64_t fh);
 void fm_zfs_meta(void *priv, const char *path, FILE *fp);
 const char **fm_btrfs_names(void);
 void *fm_btrfs_open(const char *dev, char *err, size_t errlen);
+void *fm_btrfs_open_named(const char *dev, const char *view, char *err, size_t errlen);
+int fm_btrfs_list(const char *dev, char names[][80], int max);
 void fm_btrfs_close(void *priv);
 int fm_btrfs_getattr(void *priv, const char *path, struct stat *st);
 int fm_btrfs_readdir(void *priv, const char *path, int (*cb)(void *, const char *), void *user);
@@ -85,6 +90,19 @@ int fm_btrfs_open_file(void *priv, const char *path, uint64_t *fh);
 int fm_btrfs_pread(void *priv, uint64_t fh, void *buf, size_t n, off_t off);
 void fm_btrfs_release(void *priv, uint64_t fh);
 void fm_btrfs_meta(void *priv, const char *path, FILE *fp);
+
+const char **fm_apfs_names(void);
+void *fm_apfs_open(const char *dev, char *err, size_t errlen);
+void *fm_apfs_open_named(const char *dev, const char *view, char *err, size_t errlen);
+int fm_apfs_list(const char *dev, char names[][80], int max);
+void fm_apfs_close(void *priv);
+int fm_apfs_getattr(void *priv, const char *path, struct stat *st);
+int fm_apfs_readdir(void *priv, const char *path, int (*cb)(void *, const char *), void *user);
+int fm_apfs_readlink(void *priv, const char *path, char *buf, size_t buflen);
+int fm_apfs_open_file(void *priv, const char *path, uint64_t *fh);
+int fm_apfs_pread(void *priv, uint64_t fh, void *buf, size_t n, off_t off);
+void fm_apfs_release(void *priv, uint64_t fh);
+void fm_apfs_meta(void *priv, const char *path, FILE *fp);
 
 const char **fm_squash_names(void);
 void *fm_squash_open(const char *dev, char *err, size_t errlen);
@@ -141,6 +159,19 @@ int fm_xfs_pread(void *priv, uint64_t fh, void *buf, size_t n, off_t off);
 void fm_xfs_release(void *priv, uint64_t fh);
 void fm_xfs_meta(void *priv, const char *path, FILE *fp);
 
+const char **fm_apfs_names(void);
+void *fm_apfs_open(const char *dev, char *err, size_t errlen);
+void *fm_apfs_open_named(const char *dev, const char *view, char *err, size_t errlen);
+int fm_apfs_list(const char *dev, char names[][80], int max);
+void fm_apfs_close(void *priv);
+int fm_apfs_getattr(void *priv, const char *path, struct stat *st);
+int fm_apfs_readdir(void *priv, const char *path, int (*cb)(void *, const char *), void *user);
+int fm_apfs_readlink(void *priv, const char *path, char *buf, size_t buflen);
+int fm_apfs_open_file(void *priv, const char *path, uint64_t *fh);
+int fm_apfs_pread(void *priv, uint64_t fh, void *buf, size_t n, off_t off);
+void fm_apfs_release(void *priv, uint64_t fh);
+void fm_apfs_meta(void *priv, const char *path, FILE *fp);
+
 static int listed(const char **names, const char *fstype)
 {
     int i;
@@ -158,7 +189,8 @@ int fm_volfs_supports(const char *fstype)
     return listed(fm_ext_names(), fstype) || listed(fm_nt_names(), fstype) || listed(fm_fat_names(), fstype) ||
            listed(fm_exfat_names(), fstype) || listed(fm_iso_names(), fstype) || listed(fm_zfs_names(), fstype) ||
            listed(fm_btrfs_names(), fstype) || listed(fm_xfs_names(), fstype) || listed(fm_f2fs_names(), fstype) ||
-           listed(fm_minix_names(), fstype) || listed(fm_jfs_names(), fstype) || listed(fm_squash_names(), fstype);
+           listed(fm_minix_names(), fstype) || listed(fm_jfs_names(), fstype) || listed(fm_squash_names(), fstype) ||
+           listed(fm_apfs_names(), fstype);
 }
 
 static void bind_ext(fm_volfs *fs)
@@ -281,6 +313,18 @@ static void bind_f2fs(fm_volfs *fs)
     fs->meta = fm_f2fs_meta;
 }
 
+static void bind_apfs(fm_volfs *fs)
+{
+    fs->close = fm_apfs_close;
+    fs->getattr = fm_apfs_getattr;
+    fs->readdir = fm_apfs_readdir;
+    fs->readlink = fm_apfs_readlink;
+    fs->open_file = fm_apfs_open_file;
+    fs->pread = fm_apfs_pread;
+    fs->release = fm_apfs_release;
+    fs->meta = fm_apfs_meta;
+}
+
 static void bind_xfs(fm_volfs *fs)
 {
     fs->close = fm_xfs_close;
@@ -293,49 +337,84 @@ static void bind_xfs(fm_volfs *fs)
     fs->meta = fm_xfs_meta;
 }
 
+static void split_view(const char *spec, char *dev, size_t devlen, const char **view)
+{
+    const char *hash;
+    snprintf(dev, devlen, "%s", spec ? spec : "");
+    *view = NULL;
+    hash = strrchr(dev, '#');
+    if (hash && hash != dev) {
+        *(char *)hash = '\0';
+        *view = hash + 1;
+    }
+}
+
+int fm_volfs_list_views(const char *fstype, const char *dev, char names[][80], int max)
+{
+    char path[FM_PATH_MAX];
+    const char *view = NULL;
+    if (!fstype || !dev || max <= 0)
+        return 0;
+    split_view(dev, path, sizeof path, &view);
+    (void)view;
+    if (listed(fm_apfs_names(), fstype))
+        return fm_apfs_list(path, names, max);
+    if (listed(fm_btrfs_names(), fstype))
+        return fm_btrfs_list(path, names, max);
+    if (listed(fm_zfs_names(), fstype))
+        return fm_zfs_list(path, names, max);
+    return 0;
+}
+
 int fm_volfs_open(const char *fstype, const char *dev, fm_volfs **out, char *err, size_t errlen)
 {
     fm_volfs *fs = calloc(1, sizeof *fs);
+    char path[FM_PATH_MAX];
+    const char *view = NULL;
     if (!fs) {
         snprintf(err, errlen, "out of memory");
         return -1;
     }
+    split_view(dev, path, sizeof path, &view);
     if (listed(fm_ext_names(), fstype)) {
-        fs->priv = fm_ext_open(dev, err, errlen);
+        fs->priv = fm_ext_open(path, err, errlen);
         bind_ext(fs);
     } else if (listed(fm_nt_names(), fstype)) {
-        fs->priv = fm_nt_open(dev, err, errlen);
+        fs->priv = fm_nt_open(path, err, errlen);
         bind_nt(fs);
     } else if (listed(fm_fat_names(), fstype)) {
-        fs->priv = fm_fat_open(dev, err, errlen);
+        fs->priv = fm_fat_open(path, err, errlen);
         bind_dos(fs);
     } else if (listed(fm_exfat_names(), fstype)) {
-        fs->priv = fm_exfat_open(dev, err, errlen);
+        fs->priv = fm_exfat_open(path, err, errlen);
         bind_dos(fs);
     } else if (listed(fm_iso_names(), fstype)) {
-        fs->priv = fm_iso_open(dev, err, errlen);
+        fs->priv = fm_iso_open(path, err, errlen);
         bind_iso(fs);
     } else if (listed(fm_zfs_names(), fstype)) {
-        fs->priv = fm_zfs_open(dev, err, errlen);
+        fs->priv = view && view[0] ? fm_zfs_open_named(path, view, err, errlen) : fm_zfs_open(path, err, errlen);
         bind_zfs(fs);
     } else if (listed(fm_btrfs_names(), fstype)) {
-        fs->priv = fm_btrfs_open(dev, err, errlen);
+        fs->priv = view && view[0] ? fm_btrfs_open_named(path, view, err, errlen) : fm_btrfs_open(path, err, errlen);
         bind_btrfs(fs);
     } else if (listed(fm_xfs_names(), fstype)) {
-        fs->priv = fm_xfs_open(dev, err, errlen);
+        fs->priv = fm_xfs_open(path, err, errlen);
         bind_xfs(fs);
     } else if (listed(fm_squash_names(), fstype)) {
-        fs->priv = fm_squash_open(dev, err, errlen);
+        fs->priv = fm_squash_open(path, err, errlen);
         bind_squash(fs);
     } else if (listed(fm_minix_names(), fstype)) {
-        fs->priv = fm_minix_open(dev, err, errlen);
+        fs->priv = fm_minix_open(path, err, errlen);
         bind_minix(fs);
     } else if (listed(fm_jfs_names(), fstype)) {
-        fs->priv = fm_jfs_open(dev, err, errlen);
+        fs->priv = fm_jfs_open(path, err, errlen);
         bind_jfs(fs);
     } else if (listed(fm_f2fs_names(), fstype)) {
-        fs->priv = fm_f2fs_open(dev, err, errlen);
+        fs->priv = fm_f2fs_open(path, err, errlen);
         bind_f2fs(fs);
+    } else if (listed(fm_apfs_names(), fstype)) {
+        fs->priv = view && view[0] ? fm_apfs_open_named(path, view, err, errlen) : fm_apfs_open(path, err, errlen);
+        bind_apfs(fs);
     } else {
         snprintf(err, errlen, "no userspace filesystem reader");
         free(fs);

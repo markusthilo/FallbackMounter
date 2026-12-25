@@ -14,7 +14,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#define FM_VERSION "0.1.0"
+#define FM_VERSION "0.2.0-alpha"
 #define FM_PART_MAX 128
 #define FM_PATH_MAX 4096
 #define FM_ERR_MAX 768
@@ -58,6 +58,7 @@ typedef struct fm_region {
     uint64_t length;
     char type[32];
     int partno;
+    int imageno;
 } fm_region;
 
 typedef struct fm_mount_opts {
@@ -88,6 +89,22 @@ typedef struct fm_mount_opts {
     int nest_depth_set;
     int jobs;
     int jobs_set;
+    int no_carving;
+    int carving_only;
+    int scan_lost;
+    uint64_t scan_step;
+    int raid_level;
+    int raid_level_set;
+    const char *raid_order;
+    uint32_t raid_chunk;
+    int raid_chunk_set;
+    int raid_layout;
+    int raid_layout_set;
+    int raid_missing;
+    int raid_missing_set;
+    const char *apfs_volume;
+    const char *btrfs_subvol;
+    const char *zfs_dataset;
 } fm_mount_opts;
 
 typedef struct fm_mount_item {
@@ -141,9 +158,12 @@ void fm_write_info_json(FILE *fp, const fm_probe_info *probe, const char *mountp
                         const fm_mount_report *rep);
 int fm_write_hashcat(FILE *fp, const fm_probe_info *probe);
 int fm_parse_region(const char *text, uint64_t *offset, uint64_t *length, int *partno);
+int fm_parse_part(const char *text, uint64_t *offset, int *partno, int *imageno, char *type, size_t typelen);
 int fm_ewf_media_md5(const char *path, char out[33], char *err, size_t errlen);
 int fm_detect_format(const char *path, char *format, size_t formatlen, uint64_t *size_out, char *err,
                      size_t errlen);
+int fm_block_force_ro(const char *path, char *err, size_t errlen);
+int fm_source_md5(const char *path, char out[33], char *err, size_t errlen);
 int fm_mount(const char *source, const char *mountpoint, const fm_mount_opts *opt,
              fm_mount_report *rep, char *err, size_t errlen);
 int fm_mount_images(const char **sources, int nsources, const char *mountpoint, const fm_mount_opts *opt,

@@ -294,6 +294,35 @@ static int nbd_child(const char *backend, const char *format, const char *devpat
     return rc;
 }
 
+struct raid_read {
+    fm_raid *raid;
+};
+
+static int pread_raid(void *ctx, uint8_t *buf, uint32_t len, uint64_t off)
+{
+    struct raid_read *rr = ctx;
+    return fm_raid_pread(rr->raid, buf, len, off);
+}
+
+static int nbd_child_raid(const char *specfile, const char *devpath, const char *logfile)
+{
+    char err[FM_ERR_MAX];
+    fm_raid *raid = NULL;
+    struct raid_read rr;
+    int rc;
+
+    child_log(logfile);
+    if (fm_raid_open_spec(specfile, &raid, err, sizeof err) != 0 || !raid) {
+        fprintf(stderr, "%s\n", err[0] ? err : "RAID reconstruction failed");
+        fm_raid_close(raid);
+        return 1;
+    }
+    rr.raid = raid;
+    rc = nbd_run(devpath, fm_raid_size(raid), pread_raid, &rr);
+    fm_raid_close(raid);
+    return rc;
+}
+
 static int nbd_child_vss(const char *device, int store, const char *devpath, const char *logfile)
 {
     char err[FM_ERR_MAX];
@@ -410,6 +439,11 @@ int fm_nbd_find_free(char *dev, size_t devlen, char *err, size_t errlen)
     if (load_nbd_module(err, errlen) != 0)
         return -1;
     nbd_lock();
+    if (nbd_lock_fd < 0) {
+        fm_nbd_claim_done();
+        snprintf(err, errlen, "cannot lock the nbd device list");
+        return -1;
+    }
     for (i = 0; i < 16; i++) {
         char node[32];
         unsigned long long sectors = 1;
@@ -574,6 +608,56 @@ int fm_nbd_serve_vss(const char *device, int store, const char *logfile, char *d
         log_line(logfile, msg, sizeof msg);
         if (msg[0])
             snprintf(err, errlen, "shadow copy device failed: %s", msg);
+        fm_nbd_claim_done();
+        fm_nbd_disconnect(node);
+        kill(pid, SIGTERM);
+        usleep(200000);
+        if (waitpid(pid, &st, WNOHANG) == 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+        }
+        return -1;
+    }
+    fm_nbd_claim_done();
+    snprintf(dev, devlen, "%s", node);
+    if (pid_out)
+        *pid_out = pid;
+    return 0;
+}
+
+int fm_nbd_serve_raid(const char *specfile, const char *logfile, char *dev, size_t devlen, pid_t *pid_out, char *err,
+                      size_t errlen)
+{
+    pid_t pid;
+    int st = 0;
+    char node[32];
+
+    if (!specfile || !specfile[0] || !dev || devlen < 16) {
+        snprintf(err, errlen, "internal error: missing RAID reconstruction spec");
+        return -1;
+    }
+    if (fm_nbd_find_free(node, sizeof node, err, errlen) != 0)
+        return -1;
+
+    pid = fork();
+    if (pid < 0) {
+        fm_nbd_claim_done();
+        snprintf(err, errlen, "fork: %s", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        signal(SIGHUP, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+        signal(SIGPIPE, SIG_IGN);
+        setsid();
+        _exit(nbd_child_raid(specfile, node, logfile));
+    }
+
+    if (fm_nbd_wait_connected(node, pid, err, errlen) != 0) {
+        char msg[400];
+        log_line(logfile, msg, sizeof msg);
+        if (msg[0])
+            snprintf(err, errlen, "RAID reconstruction device failed: %s", msg);
         fm_nbd_claim_done();
         fm_nbd_disconnect(node);
         kill(pid, SIGTERM);

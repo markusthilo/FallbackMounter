@@ -1,280 +1,981 @@
 #include "internal.h"
 
 #include <errno.h>
-#include <time.h>
-#include <ntfs-3g/attrib.h>
-#include <ntfs-3g/dir.h>
-#include <ntfs-3g/layout.h>
-#include <ntfs-3g/ntfstime.h>
-#include <ntfs-3g/unistr.h>
-#include <ntfs-3g/volume.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+/* In-tree NTFS reader. Layout follows the public NTFS on-disk description
+   used by forensic tools. The volume is opened read-only. $LogFile is not
+   replayed, so a dirty or hibernated volume is shown as it sits on disk.
+   A bad MFT record or index entry is skipped. */
+
+#define NT_ROOT 5u
+#define AT_STANDARD 0x10u
+#define AT_FILENAME 0x30u
+#define AT_DATA 0x80u
+#define AT_INDEX_ROOT 0x90u
+#define AT_INDEX_ALLOC 0xa0u
+#define AT_REPARSE 0xc0u
+#define AT_END 0xffffffffu
+#define MAX_RUNS 4096
+#define MAX_PATH 64
+#define MAX_REC 4096
+
+typedef struct nt_run {
+    int64_t vcn;
+    int64_t lcn;
+    int64_t len;
+} nt_run;
 
 typedef struct nt_file {
-    ntfs_inode *ni;
-    ntfs_attr *data;
+    uint64_t mft;
+    uint64_t size;
 } nt_file;
 
 typedef struct nt_fs {
-    ntfs_volume *vol;
+    int fd;
+    uint32_t bps;
+    uint32_t spc;
+    uint32_t cluster;
+    uint32_t rec_size;
+    uint32_t idx_size;
+    uint64_t mft_off;
+    uint64_t size;
+    nt_run *mft_runs;
+    int nmft;
     nt_file *open[64];
     int nopen;
 } nt_fs;
 
-static int nt_is_dir(ntfs_inode *ni)
+static int pread_full(int fd, void *buf, size_t n, off_t off)
 {
-    uint32_t flags = le32_to_cpu(ni->flags);
-    if (ni->mrec && (le16_to_cpu(ni->mrec->flags) & 0x0002))
-        return 1;
-    /* 0x10 is the directory attribute. 0x10000000 is the $I30 index bit,
-       which is how this volume marks its root directory. */
-    if (flags & 0x10000010u)
-        return 1;
+    uint8_t *p = buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = pread(fd, p + got, n - got, off + (off_t)got);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (r == 0)
+            return -1;
+        got += (size_t)r;
+    }
     return 0;
 }
 
-static int nt_mode(ntfs_inode *ni)
+static int64_t signed_le(const uint8_t *p, int n)
 {
-    uint32_t flags = le32_to_cpu(ni->flags);
-    if (flags & 0x400)
-        return S_IFLNK | 0777;
-    if (nt_is_dir(ni))
-        return S_IFDIR | 0555;
-    return S_IFREG | 0444;
+    uint64_t v = 0;
+    int i;
+    if (n <= 0 || n > 8)
+        return 0;
+    for (i = 0; i < n; i++)
+        v |= (uint64_t)p[i] << (8 * i);
+    if (p[n - 1] & 0x80)
+        v |= ~0ull << (8 * n);
+    return (int64_t)v;
 }
 
-static ntfs_inode *nt_lookup(nt_fs *nfs, const char *path)
+static int parse_runs(const uint8_t *p, size_t n, nt_run *runs, int cap, int *nout)
 {
-    char full[4096];
-    if (!path || !path[0])
-        return ntfs_inode_open(nfs->vol, FILE_root);
-    snprintf(full, sizeof full, "/%s", path);
-    return ntfs_pathname_to_inode(nfs->vol, NULL, full);
+    size_t i = 0;
+    int64_t vcn = 0;
+    int64_t lcn = 0;
+    int count = 0;
+    while (i < n && p[i]) {
+        int len_sz = p[i] & 0x0f;
+        int off_sz = p[i] >> 4;
+        int64_t len;
+        if (len_sz == 0 || len_sz > 8 || off_sz > 8 || i + 1 + (size_t)len_sz + (size_t)off_sz > n)
+            return -1;
+        len = signed_le(p + i + 1, len_sz);
+        if (len <= 0)
+            return -1;
+        i += 1 + (size_t)len_sz;
+        if (off_sz)
+            lcn += signed_le(p + i, off_sz);
+        if (count >= cap)
+            return -1;
+        runs[count].vcn = vcn;
+        runs[count].lcn = off_sz ? lcn : -1;
+        runs[count].len = len;
+        count++;
+        vcn += len;
+        i += (size_t)off_sz;
+    }
+    *nout = count;
+    return 0;
+}
+
+static int apply_fixup(uint8_t *rec, uint32_t size, uint32_t bps)
+{
+    uint16_t usa = fm_le16(rec + 4);
+    uint16_t n = fm_le16(rec + 6);
+    uint16_t i;
+    if (usa < 8 || n == 0 || (uint32_t)usa + (uint32_t)n * 2 > size)
+        return -1;
+    if ((uint32_t)(n - 1) * bps > size)
+        return -1;
+    for (i = 1; i < n; i++) {
+        uint32_t end = (uint32_t)i * bps;
+        if (end < 2 || end > size)
+            return -1;
+        rec[end - 2] = rec[usa + i * 2];
+        rec[end - 1] = rec[usa + i * 2 + 1];
+    }
+    return 0;
+}
+
+static int read_clusters(const nt_fs *fs, const nt_run *runs, int nruns, uint64_t vcn, uint8_t *buf, uint32_t clusters)
+{
+    uint32_t done = 0;
+    while (done < clusters) {
+        int i;
+        int found = 0;
+        for (i = 0; i < nruns; i++) {
+            if ((int64_t)(vcn + done) >= runs[i].vcn && (int64_t)(vcn + done) < runs[i].vcn + runs[i].len) {
+                uint32_t chunk = (uint32_t)(runs[i].vcn + runs[i].len - (int64_t)(vcn + done));
+                uint64_t off;
+                if (chunk > clusters - done)
+                    chunk = clusters - done;
+                if (runs[i].lcn < 0) {
+                    memset(buf + done * fs->cluster, 0, chunk * fs->cluster);
+                } else {
+                    off = (uint64_t)(runs[i].lcn + ((int64_t)(vcn + done) - runs[i].vcn)) * fs->cluster;
+                    if (off + (uint64_t)chunk * fs->cluster > fs->size)
+                        return -1;
+                    if (pread_full(fs->fd, buf + done * fs->cluster, chunk * fs->cluster, (off_t)off) != 0)
+                        return -1;
+                }
+                done += chunk;
+                found = 1;
+                break;
+            }
+        }
+        if (!found)
+            return -1;
+    }
+    return 0;
+}
+
+static int read_mft_bytes(const nt_fs *fs, uint64_t off, uint8_t *buf, uint32_t n)
+{
+    uint64_t vcn;
+    uint32_t inner;
+    uint8_t *tmp;
+    uint32_t clusters;
+    if (!fs->mft_runs || fs->nmft <= 0)
+        return -1;
+    vcn = off / fs->cluster;
+    inner = (uint32_t)(off % fs->cluster);
+    clusters = (inner + n + fs->cluster - 1) / fs->cluster;
+    tmp = malloc((size_t)clusters * fs->cluster);
+    if (!tmp)
+        return -1;
+    if (read_clusters(fs, fs->mft_runs, fs->nmft, vcn, tmp, clusters) != 0) {
+        free(tmp);
+        return -1;
+    }
+    memcpy(buf, tmp + inner, n);
+    free(tmp);
+    return 0;
+}
+
+static int load_record(const nt_fs *fs, uint64_t mft, uint8_t *rec)
+{
+    uint64_t off = mft * fs->rec_size;
+    if (fs->mft_runs)
+        return read_mft_bytes(fs, off, rec, fs->rec_size) == 0 && memcmp(rec, "FILE", 4) == 0 &&
+                       apply_fixup(rec, fs->rec_size, fs->bps) == 0
+                   ? 0
+                   : -1;
+    if (fs->mft_off + off + fs->rec_size > fs->size)
+        return -1;
+    if (pread_full(fs->fd, rec, fs->rec_size, (off_t)(fs->mft_off + off)) != 0)
+        return -1;
+    if (memcmp(rec, "FILE", 4) != 0)
+        return -1;
+    return apply_fixup(rec, fs->rec_size, fs->bps);
+}
+
+static const uint8_t *find_attr(const uint8_t *rec, uint32_t rec_size, uint32_t type, const char *name)
+{
+    uint16_t off = fm_le16(rec + 20);
+    int hops = 0;
+    while ((uint32_t)off + 16 <= rec_size && hops++ < 128) {
+        uint32_t atype = fm_le32(rec + off);
+        uint32_t alen = fm_le32(rec + off + 4);
+        uint8_t nlen = rec[off + 9];
+        uint16_t noff = fm_le16(rec + off + 10);
+        if (atype == AT_END)
+            break;
+        if (alen < 16 || off + alen > rec_size)
+            break;
+        if (atype == type) {
+            if (!name && nlen == 0)
+                return rec + off;
+            if (name && nlen == strlen(name)) {
+                char tmp[64];
+                unsigned i;
+                if ((uint32_t)noff + (uint32_t)nlen * 2 > alen)
+                    return NULL;
+                for (i = 0; i < nlen && i + 1 < sizeof tmp; i++)
+                    tmp[i] = (char)rec[off + noff + i * 2];
+                tmp[i] = '\0';
+                if (strcmp(tmp, name) == 0)
+                    return rec + off;
+            }
+        }
+        off = (uint16_t)(off + alen);
+    }
+    return NULL;
+}
+
+static int attr_runs(const uint8_t *attr, nt_run *runs, int cap, int *n, uint64_t *size)
+{
+    uint32_t alen = fm_le32(attr + 4);
+    uint16_t run_off;
+    if (!attr[8])
+        return -1;
+    run_off = fm_le16(attr + 32);
+    if (run_off >= alen)
+        return -1;
+    *size = fm_le64(attr + 48);
+    return parse_runs(attr + run_off, alen - run_off, runs, cap, n);
+}
+
+static int utf16_to_utf8(const uint8_t *src, unsigned nchars, char *out, size_t outlen)
+{
+    size_t o = 0;
+    unsigned i;
+    for (i = 0; i < nchars; i++) {
+        unsigned c = src[i * 2] | (src[i * 2 + 1] << 8);
+        if (c < 0x80) {
+            if (o + 1 >= outlen)
+                break;
+            out[o++] = (char)c;
+        } else if (c < 0x800) {
+            if (o + 2 >= outlen)
+                break;
+            out[o++] = (char)(0xc0 | (c >> 6));
+            out[o++] = (char)(0x80 | (c & 0x3f));
+        } else {
+            if (o + 3 >= outlen)
+                break;
+            out[o++] = (char)(0xe0 | (c >> 12));
+            out[o++] = (char)(0x80 | ((c >> 6) & 0x3f));
+            out[o++] = (char)(0x80 | (c & 0x3f));
+        }
+    }
+    out[o] = '\0';
+    return (int)o;
+}
+
+static int name_eq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        unsigned ca = (unsigned char)*a++;
+        unsigned cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z')
+            ca += 32;
+        if (cb >= 'A' && cb <= 'Z')
+            cb += 32;
+        if (ca != cb)
+            return 0;
+    }
+    return *a == *b;
+}
+
+static int walk_index(const nt_fs *fs, const uint8_t *rec, const char *want, uint64_t *found,
+                      int (*cb)(void *, const char *), void *user);
+
+static int walk_index_block(const uint8_t *block, uint32_t size, const char *want, uint64_t *found,
+                            int (*cb)(void *, const char *), void *user)
+{
+    uint32_t off;
+    int hops = 0;
+    if (size < 32 || memcmp(block, "INDX", 4) != 0)
+        return 0;
+    off = 24 + fm_le32(block + 24);
+    while (off + 16 <= size && hops++ < 4096) {
+        uint16_t elen = fm_le16(block + off + 8);
+        uint16_t klen = fm_le16(block + off + 10);
+        uint16_t flags = fm_le16(block + off + 12);
+        if (elen < 16 || off + elen > size)
+            break;
+        if (flags & 2)
+            break;
+        if (klen >= 66 && off + 16 + klen <= size) {
+            const uint8_t *fn = block + off + 16;
+            unsigned nlen = fn[64];
+            unsigned ns = fn[65];
+            char name[512];
+            if (ns != 2 && nlen && 66 + nlen * 2 <= klen) {
+                utf16_to_utf8(fn + 66, nlen, name, sizeof name);
+                if (want && name_eq(name, want)) {
+                    *found = fm_le64(block + off) & 0x0000ffffffffffffull;
+                    return 1;
+                }
+                if (cb && strcmp(name, ".") != 0 && strcmp(name, "..") != 0 && cb(user, name) != 0)
+                    return 1;
+            }
+        }
+        off += elen;
+    }
+    return 0;
+}
+
+static int walk_index(const nt_fs *fs, const uint8_t *rec, const char *want, uint64_t *found,
+                      int (*cb)(void *, const char *), void *user)
+{
+    const uint8_t *root = find_attr(rec, fs->rec_size, AT_INDEX_ROOT, "$I30");
+    const uint8_t *alloc = find_attr(rec, fs->rec_size, AT_INDEX_ALLOC, "$I30");
+    if (!root)
+        root = find_attr(rec, fs->rec_size, AT_INDEX_ROOT, NULL);
+    if (!root || root[8])
+        return 0;
+    {
+        uint16_t voff = fm_le16(root + 20);
+        uint32_t vlen = fm_le32(root + 16);
+        const uint8_t *val;
+        uint32_t eoff;
+        int hops = 0;
+        if (voff + vlen > fm_le32(root + 4) || vlen < 32)
+            return 0;
+        val = root + voff;
+        eoff = 16 + fm_le32(val + 16);
+        while (eoff + 16 <= vlen && hops++ < 4096) {
+            uint16_t elen = fm_le16(val + eoff + 8);
+            uint16_t klen = fm_le16(val + eoff + 10);
+            uint16_t flags = fm_le16(val + eoff + 12);
+            if (elen < 16 || eoff + elen > vlen)
+                break;
+            if (flags & 2)
+                break;
+            if (klen >= 66 && eoff + 16 + klen <= vlen) {
+                const uint8_t *fn = val + eoff + 16;
+                unsigned nlen = fn[64];
+                unsigned ns = fn[65];
+                char name[512];
+                if (ns != 2 && nlen && 66 + nlen * 2 <= klen) {
+                    utf16_to_utf8(fn + 66, nlen, name, sizeof name);
+                    if (want && name_eq(name, want)) {
+                        *found = fm_le64(val + eoff) & 0x0000ffffffffffffull;
+                        return 1;
+                    }
+                    if (cb && strcmp(name, ".") != 0 && strcmp(name, "..") != 0 && cb(user, name) != 0)
+                        return 1;
+                }
+            }
+            eoff += elen;
+        }
+    }
+    if (alloc && alloc[8]) {
+        nt_run runs[MAX_RUNS];
+        int nruns = 0;
+        uint64_t asize = 0;
+        uint8_t *block;
+        uint64_t off = 0;
+        if (attr_runs(alloc, runs, MAX_RUNS, &nruns, &asize) != 0)
+            return 0;
+        block = malloc(fs->idx_size);
+        if (!block)
+            return 0;
+        while (off + fs->idx_size <= asize) {
+            uint64_t vcn = off / fs->cluster;
+            uint32_t clusters = fs->idx_size / fs->cluster;
+            if (clusters == 0)
+                clusters = 1;
+            if (read_clusters(fs, runs, nruns, vcn, block, clusters) == 0) {
+                apply_fixup(block, fs->idx_size, fs->bps);
+                if (walk_index_block(block, fs->idx_size, want, found, cb, user)) {
+                    free(block);
+                    return 1;
+                }
+            }
+            off += fs->idx_size;
+        }
+        free(block);
+    }
+    return 0;
+}
+
+static int lookup_child(const nt_fs *fs, uint64_t dir, const char *name, uint64_t *out)
+{
+    uint8_t *rec = malloc(fs->rec_size);
+    int rc = -1;
+    if (!rec)
+        return -1;
+    if (load_record(fs, dir, rec) == 0 && walk_index(fs, rec, name, out, NULL, NULL))
+        rc = 0;
+    free(rec);
+    return rc;
+}
+
+static int resolve_path(const nt_fs *fs, const char *path, uint64_t *mft)
+{
+    char tmp[4096];
+    char *save = NULL;
+    char *tok;
+    uint64_t cur = NT_ROOT;
+    int depth = 0;
+    if (!path || !path[0] || strcmp(path, "/") == 0) {
+        *mft = NT_ROOT;
+        return 0;
+    }
+    if (strlen(path) >= sizeof tmp)
+        return -1;
+    snprintf(tmp, sizeof tmp, "%s", path);
+    tok = strtok_r(tmp, "/", &save);
+    while (tok) {
+        if (++depth > MAX_PATH) {
+            return -1;
+        }
+        if (strcmp(tok, ".") != 0 && strcmp(tok, "..") != 0 && lookup_child(fs, cur, tok, &cur) != 0)
+            return -1;
+        tok = strtok_r(NULL, "/", &save);
+    }
+    *mft = cur;
+    return 0;
+}
+
+static time_t nt_time(uint64_t t, long *nsec)
+{
+    if (t < 116444736000000000ull) {
+        *nsec = 0;
+        return 0;
+    }
+    t -= 116444736000000000ull;
+    *nsec = (long)((t % 10000000ull) * 100);
+    return (time_t)(t / 10000000ull);
+}
+
+static int file_info(const nt_fs *fs, uint64_t mft, uint8_t *rec, struct stat *st, uint64_t *size_out)
+{
+    const uint8_t *std;
+    const uint8_t *data;
+    uint16_t flags;
+    int is_dir;
+    if (load_record(fs, mft, rec) != 0)
+        return -1;
+    flags = fm_le16(rec + 22);
+    is_dir = (flags & 2) != 0;
+    std = find_attr(rec, fs->rec_size, AT_STANDARD, NULL);
+    data = find_attr(rec, fs->rec_size, AT_DATA, NULL);
+    memset(st, 0, sizeof *st);
+    st->st_ino = mft;
+    st->st_nlink = fm_le16(rec + 18) ? fm_le16(rec + 18) : 1;
+    st->st_mode = is_dir ? (S_IFDIR | 0555) : (S_IFREG | 0444);
+    if (find_attr(rec, fs->rec_size, AT_REPARSE, NULL))
+        st->st_mode = S_IFLNK | 0777;
+    st->st_blksize = (blksize_t)fs->cluster;
+    if (data) {
+        if (!data[8]) {
+            st->st_size = fm_le32(data + 16);
+        } else {
+            st->st_size = (off_t)fm_le64(data + 48);
+            st->st_blocks = (blkcnt_t)(fm_le64(data + 40) / 512);
+        }
+    }
+    if (std && !std[8] && fm_le32(std + 16) >= 32) {
+        uint16_t voff = fm_le16(std + 20);
+        uint32_t alen = fm_le32(std + 4);
+        if (voff >= 24 && (uint32_t)voff + 32 <= alen && std + voff + 32 <= rec + fs->rec_size) {
+            const uint8_t *v = std + voff;
+            long nsec;
+            st->st_ctim.tv_sec = nt_time(fm_le64(v), &nsec);
+            st->st_ctim.tv_nsec = nsec;
+            st->st_mtim.tv_sec = nt_time(fm_le64(v + 8), &nsec);
+            st->st_mtim.tv_nsec = nsec;
+            st->st_atim.tv_sec = nt_time(fm_le64(v + 24), &nsec);
+            st->st_atim.tv_nsec = nsec;
+        }
+    }
+    if (size_out)
+        *size_out = (uint64_t)st->st_size;
+    return 0;
+}
+
+static int lznt1_chunk(const uint8_t *src, size_t slen, uint8_t *dst, size_t dlen, size_t *got)
+{
+    size_t si = 0;
+    size_t di = 0;
+    while (si + 2 <= slen && di < dlen) {
+        uint16_t hdr = (uint16_t)src[si] | ((uint16_t)src[si + 1] << 8);
+        size_t chunk;
+        size_t cend;
+        size_t chunk_di;
+        if (hdr == 0)
+            break;
+        si += 2;
+        chunk = (size_t)(hdr & 0x0fffu) + 1u;
+        if (si + chunk > slen)
+            return -1;
+        cend = si + chunk;
+        chunk_di = di;
+        if ((hdr & 0x8000u) == 0) {
+            size_t n = chunk;
+            if (n > 4096)
+                n = 4096;
+            if (di + n > dlen)
+                n = dlen - di;
+            memcpy(dst + di, src + si, n);
+            di += n;
+            si = cend;
+            continue;
+        }
+        while (si < cend && di < dlen && di - chunk_di < 4096) {
+            uint8_t flags = src[si++];
+            int bit;
+            for (bit = 0; bit < 8 && si < cend && di < dlen && di - chunk_di < 4096; bit++) {
+                if ((flags & (1u << bit)) == 0) {
+                    dst[di++] = src[si++];
+                } else {
+                    uint16_t tok;
+                    size_t pos = di - chunk_di;
+                    int off_bits = 4;
+                    int len_bits;
+                    int length;
+                    int back;
+                    int k;
+                    if (si + 2 > cend)
+                        return -1;
+                    tok = (uint16_t)src[si] | ((uint16_t)src[si + 1] << 8);
+                    si += 2;
+                    while (pos > (1u << off_bits) && off_bits < 12)
+                        off_bits++;
+                    len_bits = 16 - off_bits;
+                    length = (int)(tok & ((1u << len_bits) - 1u)) + 3;
+                    back = (int)(tok >> len_bits) + 1;
+                    if (back <= 0 || (size_t)back > di - chunk_di)
+                        return -1;
+                    for (k = 0; k < length && di < dlen && di - chunk_di < 4096; k++) {
+                        dst[di] = dst[di - (size_t)back];
+                        di++;
+                    }
+                }
+            }
+        }
+        si = cend;
+    }
+    *got = di;
+    return 0;
+}
+
+static int read_compressed(const nt_fs *fs, const uint8_t *data, uint64_t off, void *buf, size_t n)
+{
+    nt_run runs[MAX_RUNS];
+    int nruns = 0;
+    uint64_t size = 0;
+    uint8_t unit_shift = data[34];
+    uint32_t unit_clusters;
+    uint32_t unit_bytes;
+    uint8_t *raw;
+    uint8_t *plain;
+    uint8_t *out = buf;
+    size_t done = 0;
+    if (unit_shift == 0 || unit_shift > 8)
+        unit_shift = 4;
+    unit_clusters = 1u << unit_shift;
+    if (fs->cluster == 0 || unit_clusters > 64 || fs->cluster > 65536)
+        return -1;
+    unit_bytes = unit_clusters * fs->cluster;
+    if (unit_bytes == 0 || unit_bytes > 1024u * 1024u)
+        return -1;
+    if (attr_runs(data, runs, MAX_RUNS, &nruns, &size) != 0)
+        return -1;
+    if (off >= size)
+        return 0;
+    if (off + n > size)
+        n = (size_t)(size - off);
+    raw = malloc(unit_bytes);
+    plain = malloc(unit_bytes);
+    if (!raw || !plain) {
+        free(raw);
+        free(plain);
+        return -1;
+    }
+    while (done < n) {
+        uint64_t pos = off + done;
+        uint64_t unit = pos / unit_bytes;
+        uint32_t inner = (uint32_t)(pos % unit_bytes);
+        size_t take = unit_bytes - inner;
+        size_t plain_len = 0;
+        uint32_t c;
+        int sparse = 1;
+        if (take > n - done)
+            take = n - done;
+        memset(raw, 0, unit_bytes);
+        for (c = 0; c < unit_clusters; c++) {
+            uint64_t vcn = unit * unit_clusters + c;
+            int i;
+            for (i = 0; i < nruns; i++) {
+                if ((int64_t)vcn >= runs[i].vcn && (int64_t)vcn < runs[i].vcn + runs[i].len) {
+                    if (runs[i].lcn >= 0) {
+                        uint64_t disk = (uint64_t)(runs[i].lcn + ((int64_t)vcn - runs[i].vcn)) * fs->cluster;
+                        if (disk + fs->cluster <= fs->size &&
+                            pread_full(fs->fd, raw + c * fs->cluster, fs->cluster, (off_t)disk) == 0)
+                            sparse = 0;
+                    }
+                    break;
+                }
+            }
+        }
+        if (sparse) {
+            memset(plain, 0, unit_bytes);
+            plain_len = unit_bytes;
+        } else if (lznt1_chunk(raw, unit_bytes, plain, unit_bytes, &plain_len) != 0) {
+            /* An uncompressed unit stores the raw clusters. */
+            memcpy(plain, raw, unit_bytes);
+            plain_len = unit_bytes;
+        }
+        if (inner >= plain_len) {
+            memset(out + done, 0, take);
+        } else {
+            if (take > plain_len - inner)
+                take = plain_len - inner;
+            memcpy(out + done, plain + inner, take);
+        }
+        done += take;
+    }
+    free(raw);
+    free(plain);
+    return (int)done;
+}
+
+static int read_data(const nt_fs *fs, const uint8_t *rec, uint64_t off, void *buf, size_t n)
+{
+    const uint8_t *data = find_attr(rec, fs->rec_size, AT_DATA, NULL);
+    uint8_t *out = buf;
+    if (!data)
+        return 0;
+    if (fm_le16(data + 12) & 0x4000)
+        return -1;
+    if ((fm_le16(data + 12) & 0x0001) && data[8])
+        return read_compressed(fs, data, off, buf, n);
+    if (!data[8]) {
+        uint32_t vlen = fm_le32(data + 16);
+        uint16_t voff = fm_le16(data + 20);
+        if (off >= vlen)
+            return 0;
+        if (off + n > vlen)
+            n = (size_t)(vlen - off);
+        if (voff + off + n > fm_le32(data + 4))
+            return -1;
+        memcpy(out, data + voff + off, n);
+        return (int)n;
+    }
+    {
+        nt_run runs[MAX_RUNS];
+        int nruns = 0;
+        uint64_t size = 0;
+        uint64_t done = 0;
+        if (attr_runs(data, runs, MAX_RUNS, &nruns, &size) != 0)
+            return -1;
+        if (off >= size)
+            return 0;
+        if (off + n > size)
+            n = (size_t)(size - off);
+        while (done < n) {
+            uint64_t pos = off + done;
+            uint64_t vcn = pos / fs->cluster;
+            uint32_t inner = (uint32_t)(pos % fs->cluster);
+            size_t chunk = fs->cluster - inner;
+            uint8_t *cluster = malloc(fs->cluster);
+            int i;
+            int found = 0;
+            if (!cluster)
+                return -1;
+            if (chunk > n - done)
+                chunk = n - done;
+            for (i = 0; i < nruns; i++) {
+                if ((int64_t)vcn >= runs[i].vcn && (int64_t)vcn < runs[i].vcn + runs[i].len) {
+                    if (runs[i].lcn < 0) {
+                        memset(cluster, 0, fs->cluster);
+                    } else {
+                        uint64_t disk = (uint64_t)(runs[i].lcn + ((int64_t)vcn - runs[i].vcn)) * fs->cluster;
+                        if (disk + fs->cluster > fs->size ||
+                            pread_full(fs->fd, cluster, fs->cluster, (off_t)disk) != 0)
+                            memset(cluster, 0, fs->cluster);
+                    }
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found)
+                memset(cluster, 0, fs->cluster);
+            memcpy(out + done, cluster + inner, chunk);
+            free(cluster);
+            done += chunk;
+        }
+        return (int)done;
+    }
 }
 
 static void *nt_open(const char *dev, char *err, size_t errlen)
 {
-    nt_fs *nfs = calloc(1, sizeof *nfs);
-    if (!nfs) {
+    nt_fs *fs = calloc(1, sizeof *fs);
+    uint8_t boot[512];
+    uint8_t rec[MAX_REC];
+    off_t end;
+    int8_t rec_cl;
+    int8_t idx_cl;
+    const uint8_t *data;
+    if (!fs) {
         snprintf(err, errlen, "out of memory");
         return NULL;
     }
-    /* FORENSIC reads a dirty or hibernated volume without replaying the log
-       and without removing hiberfil.sys. */
-    nfs->vol = ntfs_mount(dev, NTFS_MNT_RDONLY | NTFS_MNT_FORENSIC);
-    if (!nfs->vol) {
-        snprintf(err, errlen, "NTFS volume cannot be opened%s%s", errno ? ": " : "", errno ? strerror(errno) : "");
-        free(nfs);
+    fs->fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fs->fd < 0) {
+        snprintf(err, errlen, "cannot open %s: %s", dev, strerror(errno));
+        free(fs);
         return NULL;
     }
-    return nfs;
+    end = lseek(fs->fd, 0, SEEK_END);
+    if (end < 512 || pread_full(fs->fd, boot, sizeof boot, 0) != 0 || memcmp(boot + 3, "NTFS    ", 8) != 0) {
+        snprintf(err, errlen, "not an NTFS volume");
+        close(fs->fd);
+        free(fs);
+        return NULL;
+    }
+    fs->size = (uint64_t)end;
+    fs->bps = fm_le16(boot + 11);
+    fs->spc = boot[13];
+    rec_cl = (int8_t)boot[64];
+    idx_cl = (int8_t)boot[68];
+    if (fs->bps < 256 || fs->bps > 4096 || fs->spc == 0) {
+        snprintf(err, errlen, "NTFS boot sector is not usable");
+        close(fs->fd);
+        free(fs);
+        return NULL;
+    }
+    fs->cluster = fs->bps * fs->spc;
+    if ((rec_cl < 0 && -rec_cl >= 32) || (idx_cl < 0 && -idx_cl >= 32)) {
+        snprintf(err, errlen, "NTFS geometry is not usable");
+        close(fs->fd);
+        free(fs);
+        return NULL;
+    }
+    fs->rec_size = rec_cl < 0 ? (1u << (unsigned)(-rec_cl)) : (uint32_t)rec_cl * fs->cluster;
+    fs->idx_size = idx_cl < 0 ? (1u << (unsigned)(-idx_cl)) : (uint32_t)idx_cl * fs->cluster;
+    fs->mft_off = fm_le64(boot + 48) * fs->cluster;
+    if (fs->cluster == 0 || fs->cluster > 65536 || fs->rec_size < 512 || fs->rec_size > MAX_REC ||
+        fs->idx_size < 512 || fs->idx_size > 65536 || fs->mft_off + fs->rec_size > fs->size) {
+        snprintf(err, errlen, "NTFS geometry is not usable");
+        close(fs->fd);
+        free(fs);
+        return NULL;
+    }
+    if (pread_full(fs->fd, rec, fs->rec_size, (off_t)fs->mft_off) != 0 || memcmp(rec, "FILE", 4) != 0 ||
+        apply_fixup(rec, fs->rec_size, fs->bps) != 0) {
+        snprintf(err, errlen, "NTFS MFT cannot be read");
+        close(fs->fd);
+        free(fs);
+        return NULL;
+    }
+    data = find_attr(rec, fs->rec_size, AT_DATA, NULL);
+    if (data && data[8]) {
+        fs->mft_runs = calloc(MAX_RUNS, sizeof *fs->mft_runs);
+        if (!fs->mft_runs || attr_runs(data, fs->mft_runs, MAX_RUNS, &fs->nmft, &fs->size) != 0) {
+            /* keep sequential fallback from the boot MFT offset */
+            free(fs->mft_runs);
+            fs->mft_runs = NULL;
+            fs->nmft = 0;
+            fs->size = (uint64_t)end;
+        } else {
+            fs->size = (uint64_t)end;
+        }
+    }
+    return fs;
 }
 
 static void nt_close(void *priv)
 {
-    nt_fs *nfs = priv;
+    nt_fs *fs = priv;
     int i;
-    if (!nfs)
+    if (!fs)
         return;
-    for (i = 0; i < nfs->nopen; i++) {
-        if (!nfs->open[i])
-            continue;
-        if (nfs->open[i]->data)
-            ntfs_attr_close(nfs->open[i]->data);
-        if (nfs->open[i]->ni)
-            ntfs_inode_close(nfs->open[i]->ni);
-        free(nfs->open[i]);
-    }
-    ntfs_umount(nfs->vol, FALSE);
-    free(nfs);
+    for (i = 0; i < fs->nopen; i++)
+        free(fs->open[i]);
+    free(fs->mft_runs);
+    close(fs->fd);
+    free(fs);
 }
 
 static int nt_getattr(void *priv, const char *path, struct stat *st)
 {
-    nt_fs *nfs = priv;
-    ntfs_inode *ni = nt_lookup(nfs, path);
-    if (!ni)
+    nt_fs *fs = priv;
+    uint64_t mft;
+    uint8_t *rec = malloc(fs->rec_size);
+    int rc;
+    if (!rec)
+        return -ENOMEM;
+    if (resolve_path(fs, path, &mft) != 0) {
+        free(rec);
         return -ENOENT;
-    memset(st, 0, sizeof *st);
-    st->st_ino = ni->mft_no;
-    st->st_mode = nt_mode(ni);
-    st->st_nlink = ni->mrec && le16_to_cpu(ni->mrec->link_count) ? le16_to_cpu(ni->mrec->link_count) : 1;
-    st->st_size = S_ISDIR(st->st_mode) ? 0 : ni->data_size;
-    st->st_blocks = ni->allocated_size > 0 ? (blkcnt_t)(ni->allocated_size / 512) : 0;
-    st->st_blksize = ni->vol && ni->vol->cluster_size > 0 ? (blksize_t)ni->vol->cluster_size : 4096;
-    st->st_atim = ntfs2timespec(ni->last_access_time);
-    st->st_mtim = ntfs2timespec(ni->last_data_change_time);
-    st->st_ctim = ntfs2timespec(ni->last_mft_change_time);
-    ntfs_inode_close(ni);
-    return 0;
+    }
+    rc = file_info(fs, mft, rec, st, NULL);
+    free(rec);
+    return rc == 0 ? 0 : -EIO;
 }
 
-struct nt_dir_ctx {
+struct nt_list {
     int (*cb)(void *, const char *);
     void *user;
-    int stop;
 };
 
-static int nt_fill(void *dirent, const ntfschar *name, const int name_len, const int name_type, const s64 pos,
-                   const MFT_REF mref, const unsigned dt_type)
+static int nt_list_cb(void *ctx, const char *name)
 {
-    struct nt_dir_ctx *ctx = dirent;
-    char *utf = NULL;
-    int n;
-    (void)pos;
-    (void)mref;
-    (void)dt_type;
-    if (ctx->stop)
-        return 0;
-    if (name_type == FILE_NAME_DOS)
-        return 0;
-    n = ntfs_ucstombs(name, name_len, &utf, 0);
-    if (n < 0 || !utf)
-        return 0;
-    if (strcmp(utf, ".") != 0 && strcmp(utf, "..") != 0) {
-        if (ctx->cb(ctx->user, utf) != 0)
-            ctx->stop = 1;
-    }
-    free(utf);
-    return 0;
+    struct nt_list *list = ctx;
+    return list->cb(list->user, name);
 }
 
 static int nt_readdir(void *priv, const char *path, int (*cb)(void *, const char *), void *user)
 {
-    nt_fs *nfs = priv;
-    ntfs_inode *ni = nt_lookup(nfs, path);
-    struct nt_dir_ctx ctx;
-    s64 pos = 0;
-    if (!ni)
+    nt_fs *fs = priv;
+    uint64_t mft;
+    uint8_t *rec;
+    struct stat st;
+    struct nt_list list;
+    if (resolve_path(fs, path, &mft) != 0)
         return -ENOENT;
-    if (!nt_is_dir(ni)) {
-        ntfs_inode_close(ni);
+    rec = malloc(fs->rec_size);
+    if (!rec)
+        return -ENOMEM;
+    if (file_info(fs, mft, rec, &st, NULL) != 0) {
+        free(rec);
+        return -EIO;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        free(rec);
         return -ENOTDIR;
     }
-    ctx.cb = cb;
-    ctx.user = user;
-    ctx.stop = 0;
-    ntfs_readdir(ni, &pos, &ctx, nt_fill);
-    ntfs_inode_close(ni);
+    list.cb = cb;
+    list.user = user;
+    walk_index(fs, rec, NULL, NULL, nt_list_cb, &list);
+    free(rec);
     return 0;
 }
 
 static int nt_readlink(void *priv, const char *path, char *buf, size_t buflen)
 {
-    nt_fs *nfs = priv;
-    ntfs_inode *ni = nt_lookup(nfs, path);
-    ntfs_attr *attr;
-    uint8_t raw[1024];
-    s64 n;
+    nt_fs *fs = priv;
+    uint64_t mft;
+    uint8_t *rec;
+    const uint8_t *rp;
     uint16_t off;
     uint16_t len;
-    const uint8_t *names;
-    size_t i;
-    size_t out = 0;
-    if (!ni)
+    if (buflen == 0)
+        return -EINVAL;
+    if (resolve_path(fs, path, &mft) != 0)
         return -ENOENT;
-    if (!(le32_to_cpu(ni->flags) & 0x400) || buflen == 0) {
-        ntfs_inode_close(ni);
+    rec = malloc(fs->rec_size);
+    if (!rec)
+        return -ENOMEM;
+    if (load_record(fs, mft, rec) != 0) {
+        free(rec);
+        return -EIO;
+    }
+    rp = find_attr(rec, fs->rec_size, AT_REPARSE, NULL);
+    if (!rp || rp[8] || fm_le32(rp + 16) < 20) {
+        free(rec);
         return -EINVAL;
     }
-    attr = ntfs_attr_open(ni, AT_REPARSE_POINT, AT_UNNAMED, 0);
-    if (!attr) {
-        ntfs_inode_close(ni);
-        return -EIO;
-    }
-    n = ntfs_attr_pread(attr, 0, sizeof raw, raw);
-    ntfs_attr_close(attr);
-    ntfs_inode_close(ni);
-    if (n < 20)
-        return -EIO;
-    off = (uint16_t)(raw[16] | (raw[17] << 8));
-    len = (uint16_t)(raw[18] | (raw[19] << 8));
-    names = raw + 20;
-    if ((size_t)off + len > (size_t)n)
-        return -EIO;
-    for (i = 0; i + 1 < len && out + 1 < buflen; i += 2) {
-        unsigned c = names[off + i] | (names[off + i + 1] << 8);
-        if (c < 128)
-            buf[out++] = (char)c;
-        else if (c < 0x800 && out + 2 < buflen) {
-            buf[out++] = (char)(0xC0 | (c >> 6));
-            buf[out++] = (char)(0x80 | (c & 0x3F));
+    {
+        uint16_t voff = fm_le16(rp + 20);
+        uint32_t alen = fm_le32(rp + 4);
+        uint32_t n = fm_le32(rp + 16);
+        const uint8_t *v;
+        if (voff < 24 || (uint32_t)voff + n > alen || rp + voff + n > rec + fs->rec_size) {
+            free(rec);
+            return -EIO;
         }
+        v = rp + voff;
+        off = fm_le16(v + 16);
+        len = fm_le16(v + 18);
+        if (20u + off + len > n) {
+            free(rec);
+            return -EIO;
+        }
+        utf16_to_utf8(v + 20 + off, len / 2, buf, buflen);
     }
-    buf[out] = '\0';
+    free(rec);
     return 0;
 }
 
 static int nt_open_file(void *priv, const char *path, uint64_t *fh)
 {
-    nt_fs *nfs = priv;
-    ntfs_inode *ni = nt_lookup(nfs, path);
+    nt_fs *fs = priv;
+    uint64_t mft;
+    uint8_t *rec;
+    struct stat st;
     nt_file *slot;
     int i;
-    if (!ni)
+    if (resolve_path(fs, path, &mft) != 0)
         return -ENOENT;
-    if (nt_is_dir(ni)) {
-        ntfs_inode_close(ni);
-        return -EISDIR;
-    }
-    for (i = 0; i < nfs->nopen; i++) {
-        if (!nfs->open[i])
-            break;
-    }
-    if (i == nfs->nopen) {
-        if (nfs->nopen >= (int)(sizeof nfs->open / sizeof nfs->open[0])) {
-            ntfs_inode_close(ni);
-            return -EMFILE;
-        }
-        nfs->nopen++;
-    }
-    slot = calloc(1, sizeof *slot);
-    if (!slot) {
-        ntfs_inode_close(ni);
+    rec = malloc(fs->rec_size);
+    if (!rec)
         return -ENOMEM;
-    }
-    slot->ni = ni;
-    slot->data = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
-    if (!slot->data) {
-        ntfs_inode_close(ni);
-        free(slot);
+    if (file_info(fs, mft, rec, &st, NULL) != 0) {
+        free(rec);
         return -EIO;
     }
-    nfs->open[i] = slot;
+    free(rec);
+    if (S_ISDIR(st.st_mode))
+        return -EISDIR;
+    for (i = 0; i < fs->nopen; i++) {
+        if (!fs->open[i])
+            break;
+    }
+    if (i == fs->nopen) {
+        if (fs->nopen >= (int)(sizeof fs->open / sizeof fs->open[0]))
+            return -EMFILE;
+        fs->nopen++;
+    }
+    slot = calloc(1, sizeof *slot);
+    if (!slot)
+        return -ENOMEM;
+    slot->mft = mft;
+    slot->size = (uint64_t)st.st_size;
+    fs->open[i] = slot;
     *fh = (uint64_t)i + 1;
     return 0;
 }
 
 static int nt_pread(void *priv, uint64_t fh, void *buf, size_t n, off_t off)
 {
-    nt_fs *nfs = priv;
-    nt_file *slot;
-    s64 got;
-    if (fh == 0 || fh > (uint64_t)nfs->nopen || !nfs->open[fh - 1])
+    nt_fs *fs = priv;
+    uint8_t *rec;
+    int got;
+    if (fh == 0 || fh > (uint64_t)fs->nopen || !fs->open[fh - 1])
         return -EBADF;
-    slot = nfs->open[fh - 1];
-    got = ntfs_attr_pread(slot->data, off, (s64)n, buf);
-    if (got < 0)
+    if (off < 0)
+        return -EINVAL;
+    rec = malloc(fs->rec_size);
+    if (!rec)
+        return -ENOMEM;
+    if (load_record(fs, fs->open[fh - 1]->mft, rec) != 0) {
+        free(rec);
         return -EIO;
-    return (int)got;
+    }
+    got = read_data(fs, rec, (uint64_t)off, buf, n);
+    free(rec);
+    return got;
 }
 
 static void nt_release(void *priv, uint64_t fh)
 {
-    nt_fs *nfs = priv;
-    nt_file *slot;
-    if (fh == 0 || fh > (uint64_t)nfs->nopen)
+    nt_fs *fs = priv;
+    if (fh == 0 || fh > (uint64_t)fs->nopen)
         return;
-    slot = nfs->open[fh - 1];
-    if (!slot)
-        return;
-    ntfs_attr_close(slot->data);
-    ntfs_inode_close(slot->ni);
-    free(slot);
-    nfs->open[fh - 1] = NULL;
+    free(fs->open[fh - 1]);
+    fs->open[fh - 1] = NULL;
 }
 
 static const char *nt_names[] = {"ntfs", "ntfs3", NULL};
@@ -317,18 +1018,36 @@ void fm_nt_release(void *priv, uint64_t fh)
 }
 void fm_nt_meta(void *priv, const char *path, FILE *fp)
 {
-    nt_fs *nfs = priv;
-    ntfs_inode *ni = nt_lookup(nfs, path);
-    struct timespec created;
-    if (!ni)
+    nt_fs *fs = priv;
+    uint64_t mft;
+    uint8_t *rec;
+    struct stat st;
+    const uint8_t *std;
+    if (resolve_path(fs, path, &mft) != 0)
         return;
-    created = ntfs2timespec(ni->creation_time);
-    fprintf(fp, ",\"flags\":\"0x%x\",\"data_size\":%lld,\"allocated_size\":%lld,\"creation_time\":%lld,\"creation_time_nsec\":%ld",
-            (unsigned)le32_to_cpu(ni->flags), (long long)ni->data_size, (long long)ni->allocated_size,
-            (long long)created.tv_sec, created.tv_nsec);
-    if (test_nino_flag(ni, v3_Extensions))
-        fprintf(fp, ",\"owner_id\":%u,\"security_id\":%u,\"quota_charged\":%llu,\"usn\":%llu", le32_to_cpu(ni->owner_id),
-                le32_to_cpu(ni->security_id), (unsigned long long)le64_to_cpu(ni->quota_charged),
-                (unsigned long long)le64_to_cpu(ni->usn));
-    ntfs_inode_close(ni);
+    rec = malloc(fs->rec_size);
+    if (!rec)
+        return;
+    if (file_info(fs, mft, rec, &st, NULL) != 0) {
+        free(rec);
+        return;
+    }
+    fprintf(fp, ",\"flags\":\"0x%x\",\"data_size\":%lld,\"allocated_size\":%lld", fm_le16(rec + 22),
+            (long long)st.st_size, (long long)st.st_blocks * 512);
+    std = find_attr(rec, fs->rec_size, AT_STANDARD, NULL);
+    if (std && !std[8] && fm_le32(std + 16) >= 8) {
+        uint16_t voff = fm_le16(std + 20);
+        uint32_t alen = fm_le32(std + 4);
+        const uint8_t *v;
+        long nsec;
+        time_t created;
+        if (voff < 24 || (uint32_t)voff + 24 > alen || std + voff + 24 > rec + fs->rec_size) {
+            free(rec);
+            return;
+        }
+        v = std + voff;
+        created = nt_time(fm_le64(v + 16), &nsec);
+        fprintf(fp, ",\"creation_time\":%lld,\"creation_time_nsec\":%ld", (long long)created, nsec);
+    }
+    free(rec);
 }

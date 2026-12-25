@@ -28,10 +28,12 @@ uint64_t fm_be64(const uint8_t *p);
 uint32_t fm_be32(const uint8_t *p);
 uint16_t fm_be16(const uint8_t *p);
 void fm_sanitize_name(const char *in, char *out, size_t outlen);
+void fm_image_stem(const char *path, char *out, size_t outlen);
 
 typedef int (*fm_read_fn)(void *ctx, void *buf, size_t n, uint64_t off);
 
 int fm_part_scan(fm_read_fn rd, void *ctx, uint64_t size, fm_part_table *out);
+int fm_part_scan_opt(fm_read_fn rd, void *ctx, uint64_t size, fm_part_table *out, uint64_t scan_step);
 
 typedef struct fm_image fm_image;
 typedef struct fm_ewf fm_ewf;
@@ -56,6 +58,7 @@ int fm_detect_format(const char *path, char *format, size_t formatlen,
 const char *fm_qemu_name(const char *format);
 int fm_format_wrapped(const char *format);
 int fm_container_kind(const char *path);
+int fm_unknown_container(const char *path);
 int fm_extract_layer(const char *src, const char *destdir, const fm_mount_opts *opt, char *err, size_t errlen);
 int fm_unwrap(const char *source, const char *workdir, const fm_mount_opts *opt, char *out, size_t outlen,
               int *is_tree, char *format, size_t formatlen, char *note, size_t notelen, char *err, size_t errlen);
@@ -66,6 +69,32 @@ int fm_nbd_serve(const char *backend, const char *format, const char *logfile, c
                  pid_t *pid_out, char *err, size_t errlen);
 int fm_nbd_serve_vss(const char *device, int store, const char *logfile, char *dev, size_t devlen,
                      pid_t *pid_out, char *err, size_t errlen);
+int fm_nbd_serve_raid(const char *specfile, const char *logfile, char *dev, size_t devlen, pid_t *pid_out,
+                      char *err, size_t errlen);
+
+#define FM_RAID_MAX 32
+typedef struct fm_raid_geo {
+    int level;
+    int layout;
+    uint32_t chunk;
+    int raid_disks;
+    uint64_t data_offset;
+    uint64_t data_size;
+    int role;
+    char uuid[64];
+} fm_raid_geo;
+
+typedef struct fm_raid fm_raid;
+int fm_raid_read_member(const char *dev, fm_raid_geo *geo, char *err, size_t errlen);
+int fm_raid_write_spec(const char *path, const fm_raid_geo *geo, const char **members, int nmembers, char *err,
+                       size_t errlen);
+int fm_raid_open_spec(const char *path, fm_raid **out, char *err, size_t errlen);
+int fm_raid_pread(fm_raid *raid, void *buf, size_t n, uint64_t off);
+uint64_t fm_raid_size(const fm_raid *raid);
+void fm_raid_close(fm_raid *raid);
+int fm_block_force_ro(const char *path, char *err, size_t errlen);
+void fm_block_restore_rw(void);
+int fm_source_md5(const char *path, char out[33], char *err, size_t errlen);
 
 typedef struct fm_vss fm_vss;
 int fm_vss_open(const char *path, fm_vss **out, char *err, size_t errlen);

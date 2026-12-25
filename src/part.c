@@ -1,6 +1,7 @@
 #include "internal.h"
 
 #include <ctype.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -903,11 +904,21 @@ static void probe_origin(fm_read_fn rd, void *ctx, fm_part *part)
             guess = "LVM2_member";
             break;
         }
+        if (vol_span(part) >= 16 * 512) {
+            uint8_t sb[8];
+            uint64_t sectors = vol_span(part) / 512;
+            uint64_t sb_off = ((sectors - 16) & ~7ull) * 512ull;
+            if (read_exact(rd, ctx, sb, sizeof sb, off + sb_off) == 0 && fm_le32(sb) == 0xa92b4efcu &&
+                fm_le32(sb + 4) == 1) {
+                guess = "linux_raid_member";
+                break;
+            }
+        }
         if (vol_span(part) >= 128 * 1024) {
             uint8_t sb[8];
             uint64_t sb_off = (vol_span(part) & ~((uint64_t)65536 - 1)) - 65536;
             if (read_exact(rd, ctx, sb, sizeof sb, off + sb_off) == 0 && fm_le32(sb) == 0xa92b4efcu &&
-                fm_le32(sb + 4) <= 1) {
+                fm_le32(sb + 4) == 0) {
                 guess = "linux_raid_member";
                 break;
             }
@@ -1389,7 +1400,7 @@ static const struct gpt_map gpt_types[] = {
     {"0fc63daf848347728e793d69d8477de4", "Linux filesystem", 1},
     {"0657fd6da4ab43c484e50933c84b4f4f", "Linux swap", 0},
     {"e6d6d379f50744c2a23c238f2a3df928", "Linux LVM", 1},
-    {"a19d880f05fc4d3ba006743f0f84911e", "Linux RAID", 0},
+    {"a19d880f05fc4d3ba006743f0f84911e", "Linux RAID", 1},
     {"ca7d7ccb63ed4c53861c1742536059cc", "Linux LUKS", 1},
     {"2168614864496e6f744e656564454649", "BIOS boot", 0},
     {"48465300000011aaaa1100306543ecac", "Apple HFS+", 1},
@@ -1469,12 +1480,22 @@ static int parse_gpt(fm_read_fn rd, void *ctx, uint64_t size, int sector, fm_par
         end_lba = fm_le64(e + 40);
         if (end_lba < start_lba)
             continue;
-        guid_hex(e, hex);
-        utf16le_to_utf8(e + 56, 36, name, sizeof name);
-        map = lookup_gpt(hex);
-        add_part(t, (int)i + 1, start_lba * (uint64_t)sector,
-                 (end_lba - start_lba + 1) * (uint64_t)sector,
-                 map ? map->name : "GPT partition", name, 0);
+        if (sector <= 0 || start_lba > UINT64_MAX / (uint64_t)sector)
+            continue;
+        {
+            uint64_t start = start_lba * (uint64_t)sector;
+            uint64_t span_lba = end_lba - start_lba + 1;
+            uint64_t span;
+            if (span_lba > UINT64_MAX / (uint64_t)sector)
+                continue;
+            span = span_lba * (uint64_t)sector;
+            if (start >= size || span > size - start)
+                continue;
+            guid_hex(e, hex);
+            utf16le_to_utf8(e + 56, 36, name, sizeof name);
+            map = lookup_gpt(hex);
+            add_part(t, (int)i + 1, start, span, map ? map->name : "GPT partition", name, 0);
+        }
         if (map && !map->mount_default && t->nparts > 0)
             t->parts[t->nparts - 1].mount_default = 0;
         ok = 1;
@@ -1706,7 +1727,7 @@ static int parse_gpt_at(fm_read_fn rd, void *ctx, uint64_t size, uint64_t header
             continue;
         start = (int64_t)start_lba * 512 + bias;
         span = (end_lba - start_lba + 1) * 512;
-        if (start < 0 || (uint64_t)start + span > size)
+        if (start < 0 || (uint64_t)start >= size || span > size - (uint64_t)start)
             continue;
         guid_hex(e, hex);
         utf16le_to_utf8(e + 56, 36, name, sizeof name);
@@ -1838,11 +1859,167 @@ static void apply_guess_and_policy(fm_read_fn rd, void *ctx, fm_part_table *t)
             p->mount_default = 0;
         if (strcmp(p->fs_guess, "LDM") == 0)
             p->mount_default = 1;
+        if (strcmp(p->fs_guess, "linux_raid_member") == 0 || strcmp(p->fs_guess, "isw_raid_member") == 0 ||
+            strcmp(p->fs_guess, "ddf_raid_member") == 0)
+            p->mount_default = 1;
     }
 }
 
-int fm_part_scan(fm_read_fn rd, void *ctx, uint64_t size, fm_part_table *out)
+static int range_taken(const fm_part_table *t, uint64_t start, uint64_t size)
 {
+    int i;
+    uint64_t end = start + size;
+    for (i = 0; i < t->nparts; i++) {
+        uint64_t ps = t->parts[i].start;
+        uint64_t pe = ps + t->parts[i].size;
+        if (t->whole_disk)
+            continue;
+        if (start < pe && ps < end)
+            return 1;
+    }
+    return 0;
+}
+
+static int hit_known(const fm_part_table *t, uint64_t start)
+{
+    int i;
+    for (i = 0; i < t->nparts; i++) {
+        if (t->parts[i].start == start || t->parts[i].start + t->parts[i].data_off == start)
+            return 1;
+    }
+    return 0;
+}
+
+static uint64_t guess_volume_size(const uint8_t *p, size_t n, const char *magic, uint64_t remain)
+{
+    uint64_t size = remain;
+    if (magic && strcmp(magic, "ntfs") == 0 && n >= 0x30) {
+        uint16_t bps = fm_le16(p + 0x0b);
+        uint64_t sectors = fm_le64(p + 0x28);
+        if (bps >= 512 && sectors)
+            size = sectors * bps;
+    } else if (magic && strcmp(magic, "vfat") == 0 && n >= 0x30) {
+        uint16_t bps = fm_le16(p + 0x0b);
+        uint16_t small = fm_le16(p + 0x13);
+        uint32_t large = fm_le32(p + 0x20);
+        uint64_t sectors = small ? small : large;
+        if (bps >= 512 && sectors)
+            size = sectors * bps;
+    } else if (magic && (strcmp(magic, "ext2") == 0 || strcmp(magic, "ext3") == 0 || strcmp(magic, "ext4") == 0) &&
+               n >= 1024 + 8) {
+        uint32_t blocks = fm_le32(p + 1024 + 4);
+        uint32_t log = fm_le32(p + 1024 + 24);
+        if (log <= 6 && blocks)
+            size = (uint64_t)blocks << (10 + log);
+    }
+    if (size == 0 || size > remain)
+        size = remain;
+    return size;
+}
+
+static const char *probe_lost_at(fm_read_fn rd, void *ctx, uint64_t size, uint64_t off, uint8_t *buf, size_t buflen,
+                                 size_t *got)
+{
+    size_t need = 4096;
+    const char *magic;
+
+    *got = 0;
+    if (off + 512 > size)
+        return NULL;
+    if (need > size - off)
+        need = (size_t)(size - off);
+    if (need > buflen)
+        need = buflen;
+    if (read_exact(rd, ctx, buf, need, off) != 0)
+        return NULL;
+    *got = need;
+    magic = header_magic(buf, need);
+    if (magic)
+        return magic;
+    if ((off & 4095ull) == 0 || (need >= 512 && buf[510] == 0x55 && buf[511] == 0xaa)) {
+        size_t wide = 0x20008;
+        if (wide > size - off)
+            wide = (size_t)(size - off);
+        if (wide > buflen)
+            wide = buflen;
+        if (wide > need && read_exact(rd, ctx, buf, wide, off) == 0) {
+            *got = wide;
+            return header_magic(buf, wide);
+        }
+    }
+    return NULL;
+}
+
+static void scan_lost_volumes(fm_read_fn rd, void *ctx, uint64_t size, fm_part_table *t, uint64_t step)
+{
+    uint8_t *buf;
+    uint64_t off;
+    int next;
+
+    if (step < 512)
+        step = 512;
+    step &= ~511ull;
+    if (step < 512)
+        step = 512;
+    buf = malloc(0x20008);
+    if (!buf)
+        return;
+    next = 1;
+    while (next <= t->nparts) {
+        int i;
+        int used = 0;
+        for (i = 0; i < t->nparts; i++) {
+            if (t->parts[i].number == next)
+                used = 1;
+        }
+        if (!used)
+            break;
+        next++;
+    }
+    for (off = 0; off + 512 <= size && t->nparts < FM_PART_MAX; off += step) {
+        const char *magic;
+        size_t got = 0;
+        uint64_t vsize;
+        if (hit_known(t, off) || range_taken(t, off, 512))
+            continue;
+        if (t->whole_disk && off < FM_HEAD_SCAN)
+            continue;
+        magic = probe_lost_at(rd, ctx, size, off, buf, 0x20008, &got);
+        if (!magic)
+            continue;
+        vsize = guess_volume_size(buf, got, magic, size - off);
+        if (vsize < 512)
+            continue;
+        if (range_taken(t, off, vsize > 512 ? 512 : vsize))
+            continue;
+        if (add_part(t, next, off, vsize, "lost volume", NULL, 0) != 0)
+            break;
+        snprintf(t->parts[t->nparts - 1].fs_guess, sizeof t->parts[0].fs_guess, "%s", magic);
+        snprintf(t->parts[t->nparts - 1].detail, sizeof t->parts[0].detail, "found by lost-volume scan");
+        t->parts[t->nparts - 1].mount_default = 1;
+        if (strcmp(magic, "swap") == 0 || strcmp(magic, "refs") == 0 || strcmp(magic, "storage_spaces") == 0)
+            t->parts[t->nparts - 1].mount_default = 0;
+        next++;
+        t->whole_disk = 0;
+        if (strcmp(t->scheme, "none") == 0)
+            snprintf(t->scheme, sizeof t->scheme, "lost");
+    }
+    free(buf);
+}
+
+static int parse_gpt_backup(fm_read_fn rd, void *ctx, uint64_t size, fm_part_table *t)
+{
+    if (size >= 1024 && parse_gpt_at(rd, ctx, size, size - 512, t))
+        return 1;
+    if (size >= 8192 && parse_gpt_at(rd, ctx, size, size - 4096, t))
+        return 1;
+    return 0;
+}
+
+int fm_part_scan_opt(fm_read_fn rd, void *ctx, uint64_t size, fm_part_table *out, uint64_t scan_step)
+{
+    int have_table = 0;
+
     memset(out, 0, sizeof *out);
     out->sector_size = 512;
     if (size < 512) {
@@ -1851,38 +2028,50 @@ int fm_part_scan(fm_read_fn rd, void *ctx, uint64_t size, fm_part_table *out)
         return 0;
     }
     if (parse_mbr(rd, ctx, size, out) == 1 && out->nparts > 0) {
-        apply_guess_and_policy(rd, ctx, out);
-        return 0;
+        have_table = 1;
+    } else {
+        memset(out, 0, sizeof *out);
+        if (parse_gpt(rd, ctx, size, 512, out) == 1 && out->nparts > 0)
+            have_table = 1;
+        else {
+            memset(out, 0, sizeof *out);
+            if (parse_gpt(rd, ctx, size, 4096, out) == 1 && out->nparts > 0)
+                have_table = 1;
+            else {
+                memset(out, 0, sizeof *out);
+                if (parse_gpt_backup(rd, ctx, size, out) == 1 && out->nparts > 0)
+                    have_table = 1;
+                else {
+                    memset(out, 0, sizeof *out);
+                    if (parse_bsd_disk(rd, ctx, size, out) == 1 && out->nparts > 0)
+                        have_table = 1;
+                    else {
+                        memset(out, 0, sizeof *out);
+                        if (parse_apm(rd, ctx, size, out) == 1 && out->nparts > 0)
+                            have_table = 1;
+                        else {
+                            memset(out, 0, sizeof *out);
+                            if (parse_head(rd, ctx, size, out) == 1 && out->nparts > 0)
+                                have_table = 1;
+                        }
+                    }
+                }
+            }
+        }
     }
-    memset(out, 0, sizeof *out);
-    if (parse_gpt(rd, ctx, size, 512, out) == 1 && out->nparts > 0) {
-        apply_guess_and_policy(rd, ctx, out);
-        return 0;
+    if (!have_table) {
+        memset(out, 0, sizeof *out);
+        whole_disk(out, size);
     }
-    memset(out, 0, sizeof *out);
-    if (parse_gpt(rd, ctx, size, 4096, out) == 1 && out->nparts > 0) {
-        apply_guess_and_policy(rd, ctx, out);
-        return 0;
-    }
-    memset(out, 0, sizeof *out);
-    if (parse_bsd_disk(rd, ctx, size, out) == 1 && out->nparts > 0) {
-        apply_guess_and_policy(rd, ctx, out);
-        return 0;
-    }
-    memset(out, 0, sizeof *out);
-    if (parse_apm(rd, ctx, size, out) == 1 && out->nparts > 0) {
-        apply_guess_and_policy(rd, ctx, out);
-        return 0;
-    }
-    memset(out, 0, sizeof *out);
-    if (parse_head(rd, ctx, size, out) == 1 && out->nparts > 0) {
-        apply_guess_and_policy(rd, ctx, out);
-        return 0;
-    }
-    memset(out, 0, sizeof *out);
-    whole_disk(out, size);
+    apply_guess_and_policy(rd, ctx, out);
+    scan_lost_volumes(rd, ctx, size, out, scan_step ? scan_step : 512);
     apply_guess_and_policy(rd, ctx, out);
     return 0;
+}
+
+int fm_part_scan(fm_read_fn rd, void *ctx, uint64_t size, fm_part_table *out)
+{
+    return fm_part_scan_opt(rd, ctx, size, out, 512);
 }
 
 static void print_hash_lines(FILE *fp, const char *hashes)
@@ -1993,15 +2182,15 @@ void fm_print_probe(const fm_probe_info *probe, FILE *fp)
                         "  LUKS keyslot material is not copied here.\n",
                     nenc, nenc == 1 ? "" : "s");
         if (nraid)
-            fprintf(fp, "  %d RAID member%s. Members are assembled read-only on mount unless --no-raid is given.\n",
+            fprintf(fp, "  %d RAID member%s. Members are assembled or reconstructed read-only on mount.\n",
                     nraid, nraid == 1 ? "" : "s");
         if (nlvm)
-            fprintf(fp, "  LVM logical volumes are activated read-only on mount unless --no-lvm is given.\n");
+            fprintf(fp, "  LVM logical volumes are activated read-only on mount.\n");
         if (nbtrfs)
-            fprintf(fp, "  A btrfs mount uses the default subvolume. Names above are the ones stored in the root tree.\n");
+            fprintf(fp, "  A btrfs mount publishes the default subvolume and each other subvolume. Names above are the ones stored in the root tree.\n");
         if (nldm)
-            fprintf(fp, "  %d Windows dynamic disk%s. Volumes are assembled read-only unless --no-ldm is given.\n"
-                        "  A mirror with a missing disk stays read-only. RAID-5 with a missing disk is not assembled.\n",
+            fprintf(fp, "  %d Windows dynamic disk%s. Volumes are assembled read-only on mount.\n"
+                        "  A mirror with a missing disk stays read-only. RAID-5 with a missing disk is reconstructed read-only.\n",
                     nldm, nldm == 1 ? "" : "s");
         if (nspaces)
             fprintf(fp, "  %d Storage Spaces pool member%s. The pool is identified and not assembled.\n", nspaces,

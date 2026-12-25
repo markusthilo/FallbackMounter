@@ -8,9 +8,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/fs.h>
 #include <linux/nbd.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -204,8 +206,12 @@ static int discover_splits(const char *path, char **list, int maxn)
         if (stat(candidate, &st) != 0 || !S_ISREG(st.st_mode))
             break;
         list[n] = strdup(candidate);
-        if (!list[n])
-            break;
+        if (!list[n]) {
+            int k;
+            for (k = 0; k < n; k++)
+                free(list[k]);
+            return -1;
+        }
         n++;
     }
     return n;
@@ -449,6 +455,122 @@ static fm_image *image_new(const char *format)
     return img;
 }
 
+#define FM_RO_MAX 16
+static char g_ro_set[FM_RO_MAX][FM_PATH_MAX];
+static int g_nro_set;
+
+static void remember_ro(const char *path)
+{
+    int i;
+    if (!path || !path[0] || g_nro_set >= FM_RO_MAX)
+        return;
+    for (i = 0; i < g_nro_set; i++) {
+        if (strcmp(g_ro_set[i], path) == 0)
+            return;
+    }
+    snprintf(g_ro_set[g_nro_set], sizeof g_ro_set[0], "%s", path);
+    g_nro_set++;
+}
+
+void fm_block_restore_rw(void)
+{
+    int i;
+    int off = 0;
+    for (i = 0; i < g_nro_set; i++) {
+        int fd = open(g_ro_set[i], O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            ioctl(fd, BLKROSET, &off);
+            close(fd);
+        }
+        g_ro_set[i][0] = '\0';
+    }
+    g_nro_set = 0;
+}
+
+int fm_block_force_ro(const char *path, char *err, size_t errlen)
+{
+    struct stat st;
+    char sys[80];
+    int fd;
+    int on = 1;
+    FILE *f;
+
+    if (stat(path, &st) != 0 || !S_ISBLK(st.st_mode))
+        return 0;
+    snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u/ro", major(st.st_rdev), minor(st.st_rdev));
+    f = fopen(sys, "r");
+    if (f) {
+        int c = fgetc(f);
+        fclose(f);
+        if (c == '1')
+            return 0;
+    }
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (err && errlen)
+            snprintf(err, errlen, "cannot open %s read-only: %s", path, strerror(errno));
+        return -1;
+    }
+    if (ioctl(fd, BLKROSET, &on) != 0) {
+        int saved = errno;
+        close(fd);
+        if (geteuid() == 0) {
+            if (err && errlen)
+                snprintf(err, errlen, "cannot set %s read-only: %s", path, strerror(saved));
+            return -1;
+        }
+        return 0;
+    }
+    close(fd);
+    f = fopen(sys, "r");
+    if (f) {
+        int c = fgetc(f);
+        fclose(f);
+        if (c == '1') {
+            remember_ro(path);
+            return 0;
+        }
+    }
+    if (geteuid() == 0) {
+        if (err && errlen)
+            snprintf(err, errlen, "%s did not stay read-only", path);
+        return -1;
+    }
+    remember_ro(path);
+    return 0;
+}
+
+int fm_source_md5(const char *path, char out[33], char *err, size_t errlen)
+{
+    fm_image *img;
+    uint8_t head[65536];
+    uint64_t size = 0;
+    fm_hash hash;
+    char sha1[41];
+    int n;
+
+    if (!out)
+        return -1;
+    out[0] = '\0';
+    if (fm_ewf_media_md5(path, out, err, errlen) == 0)
+        return 0;
+    img = fm_image_open(path, NULL, err, errlen);
+    if (!img)
+        return -1;
+    size = fm_image_size(img);
+    n = fm_image_pread(img, head, sizeof head, 0);
+    fm_image_close(img);
+    if (n < 0)
+        n = 0;
+    fm_hash_init(&hash);
+    fm_hash_update(&hash, path, strlen(path));
+    fm_hash_update(&hash, &size, sizeof size);
+    if (n > 0)
+        fm_hash_update(&hash, head, (size_t)n);
+    fm_hash_hex(&hash, out, sha1);
+    return out[0] ? 0 : -1;
+}
+
 static int open_block_or_raw(fm_image *img, const char *path, int block, char *err, size_t errlen)
 {
     struct stat st;
@@ -463,6 +585,8 @@ static int open_block_or_raw(fm_image *img, const char *path, int block, char *e
     }
     if (block || S_ISBLK(st.st_mode)) {
         uint64_t bytes = 0;
+        if (fm_block_force_ro(path, err, errlen) != 0)
+            return -1;
         if (ioctl(img->fd, BLKGETSIZE64, &bytes) != 0) {
             snprintf(err, errlen, "cannot read size of %s: %s", path, strerror(errno));
             return -1;
@@ -501,11 +625,17 @@ static int open_split(fm_image *img, const char *path, char *err, size_t errlen)
         return -1;
     }
     img->nsplits = n;
+    for (i = 0; i < n; i++)
+        img->split_fds[i] = -1;
     for (i = 0; i < n; i++) {
         struct stat st;
         img->split_fds[i] = open(names[i], O_RDONLY | O_CLOEXEC);
         if (img->split_fds[i] < 0 || fstat(img->split_fds[i], &st) != 0) {
             snprintf(err, errlen, "open %s: %s", names[i], strerror(errno));
+            if (img->split_fds[i] >= 0) {
+                close(img->split_fds[i]);
+                img->split_fds[i] = -1;
+            }
             for (; i < n; i++)
                 free(names[i]);
             return -1;
@@ -585,7 +715,7 @@ int fm_image_pread(fm_image *img, void *buf, size_t n, uint64_t off)
         return 0;
     if (off >= img->size)
         return 0;
-    if (off + n > img->size)
+    if (n > img->size - off)
         n = (size_t)(img->size - off);
 
     if (strcmp(img->format, "split") == 0) {

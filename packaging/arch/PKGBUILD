@@ -15,8 +15,8 @@ depends=(
 	'zlib'
 	'device-mapper'
 	'util-linux'
-	'e2fsprogs'
-	'ntfs-3g'
+	'kmod'
+	'sudo'
 	'qemu-img'
 	'cryptsetup'
 	'lvm2'
@@ -28,13 +28,16 @@ depends=(
 	'zstd'
 	'lz4'
 )
-makedepends=('git' 'gcc' 'make' 'pkgconf' 'fuse3' 'zlib' 'e2fsprogs' 'ntfs-3g')
+makedepends=('git' 'gcc' 'make' 'pkgconf' 'fuse3' 'zlib' 'zstd' 'gzip')
 optdepends=(
 	'dislocker: BitLocker (present when that repository is enabled)'
 	'afflib: AFF images through affuse (present when that repository is enabled)'
-	'apfs-fuse: APFS containers (build from https://github.com/sgan81/apfs-fuse if the package is not installed)'
 	'7zip: 7z archives and encrypted archives that bsdtar cannot open'
 	'unrar: encrypted rar archives that bsdtar cannot open'
+	'pigz: parallel gzip decompression'
+	'lbzip2: parallel bzip2 decompression'
+	'pbzip2: parallel bzip2 decompression'
+	'unzip: zip fallback when bsdtar, 7z, and unrar cannot open the archive'
 )
 provides=('fallbackmounter')
 conflicts=('fallbackmounter')

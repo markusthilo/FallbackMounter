@@ -410,7 +410,10 @@ static int load_dir(dos_fs *d, uint32_t cluster, struct dos_list *list)
     int rc;
     memset(list, 0, sizeof *list);
     if (!d->exfat && cluster < 2) {
-        if (read_dir_bytes(d, 0, d->data_off - d->root_entries * 32, d->root_entries * 32, &buf, &len) != 0)
+        uint32_t root_bytes = d->root_entries * 32;
+        if (root_bytes > d->data_off)
+            return -1;
+        if (read_dir_bytes(d, 0, d->data_off - root_bytes, root_bytes, &buf, &len) != 0)
             return -1;
     } else if (read_dir_bytes(d, cluster, 0, 0, &buf, &len) != 0) {
         return -1;
@@ -495,9 +498,21 @@ static void *dos_open_common(const char *dev, int exfat, char *err, size_t errle
             free(d);
             return NULL;
         }
+        if (bpb[108] < 9 || bpb[108] > 12 || bpb[109] > 25) {
+            snprintf(err, errlen, "exFAT geometry is not usable");
+            close(d->fd);
+            free(d);
+            return NULL;
+        }
         d->bps = 1u << bpb[108];
         d->spc = 1u << bpb[109];
         d->cluster_bytes = d->bps * d->spc;
+        if (d->cluster_bytes == 0 || d->cluster_bytes > 32u * 1024u * 1024u) {
+            snprintf(err, errlen, "exFAT geometry is not usable");
+            close(d->fd);
+            free(d);
+            return NULL;
+        }
         d->fat_off = fm_le32(bpb + 80) * d->bps;
         fat_len = fm_le32(bpb + 84);
         heap = fm_le32(bpb + 88);
@@ -679,7 +694,7 @@ static void *exfat_open(const char *dev, char *err, size_t errlen)
     return dos_open_common(dev, 1, err, errlen);
 }
 
-static const char *fat_names[] = {"vfat", "fat", "msdos", NULL};
+static const char *fat_names[] = {"vfat", "fat", "fat32", "fat16", "fat12", "msdos", NULL};
 static const char *exfat_names[] = {"exfat", NULL};
 
 const char **fm_fat_names(void)

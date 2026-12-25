@@ -8,6 +8,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
+#ifdef HAVE_ZSTD
+#include <zstd.h>
+#endif
 
 #define BT_SUPER 0x10000u
 #define BT_HEADER 101u
@@ -187,12 +190,14 @@ static int parse_chunks(bt_fs *b, const uint8_t *array, uint32_t size)
     return 0;
 }
 
-static int collect_chunks(bt_fs *b, uint64_t bytenr)
+static int collect_chunks_at(bt_fs *b, uint64_t bytenr, int depth)
 {
     uint8_t *node = NULL;
     uint32_t nitems;
     uint32_t level;
     uint32_t i;
+    if (depth > 16)
+        return -1;
     if (read_node(b, bytenr, &node) != 0)
         return -1;
     nitems = fm_le32(node + 96);
@@ -204,7 +209,7 @@ static int collect_chunks(bt_fs *b, uint64_t bytenr)
     if (level > 0) {
         for (i = 0; i < nitems; i++) {
             uint64_t child = fm_le64(node + BT_HEADER + (size_t)i * 33u + 17u);
-            if (collect_chunks(b, child) != 0) {
+            if (collect_chunks_at(b, child, depth + 1) != 0) {
                 free(node);
                 return -1;
             }
@@ -440,10 +445,9 @@ static void stat_from_inode(const uint8_t *ino, uint64_t number, struct stat *st
     st->st_mtim.tv_nsec = (long)fm_le32(ino + 144);
 }
 
-static int find_root(bt_fs *b, const uint8_t *super)
+static int find_root_id(bt_fs *b, const uint8_t *super, uint64_t want)
 {
     uint64_t root_at = fm_le64(super + 80);
-    uint64_t want = BT_FS_TREE;
     uint8_t *node = NULL;
     uint32_t slot = 0;
     uint64_t best_off = 0;
@@ -479,12 +483,76 @@ static int find_root(bt_fs *b, const uint8_t *super)
     return 0;
 }
 
-static void *btrfs_open(const char *dev, char *err, size_t errlen)
+static int btrfs_load(bt_fs *b, uint8_t super[4096], char *err, size_t errlen)
+{
+    uint32_t nodesize;
+    uint32_t sys_size;
+    if (pread_full(b->fd, super, 4096, BT_SUPER) != 0 || memcmp(super + 64, "_BHRfS_M", 8) != 0) {
+        snprintf(err, errlen, "btrfs superblock was not found");
+        return -1;
+    }
+    nodesize = fm_le32(super + 148);
+    if (nodesize < 4096 || nodesize > 65536 || (nodesize & (nodesize - 1)) != 0) {
+        snprintf(err, errlen, "btrfs node size is not usable");
+        return -1;
+    }
+    b->nodesize = nodesize;
+    sys_size = fm_le32(super + 160);
+    if (sys_size > 2048 || 811u + sys_size > 4096 || parse_chunks(b, super + 811, sys_size) != 0 ||
+        collect_chunks_at(b, fm_le64(super + 88), 0) != 0) {
+        snprintf(err, errlen, "btrfs trees cannot be read");
+        return -1;
+    }
+    return 0;
+}
+
+static uint64_t btrfs_subvol_id(bt_fs *b, const uint8_t *super, const char *want)
+{
+    uint64_t root_at = fm_le64(super + 80);
+    uint8_t *node = NULL;
+    uint32_t slot = 0;
+    if (!want || !want[0])
+        return BT_FS_TREE;
+    if (want[0] >= '0' && want[0] <= '9')
+        return strtoull(want, NULL, 10);
+    if (search_leaf(b, root_at, 0, BT_ROOT_ITEM, 0, &node, &slot) != 0)
+        return 0;
+    while (node) {
+        uint32_t nitems = fm_le32(node + 96);
+        uint64_t obj;
+        unsigned type;
+        uint64_t off;
+        if (slot >= nitems)
+            break;
+        leaf_key(node, slot, &obj, &type, &off);
+        if (type == 156u) { /* ROOT_REF */
+            uint32_t dsz = 0;
+            const uint8_t *data = item_data(node, b->nodesize, slot, &dsz);
+            if (data && dsz >= 18) {
+                uint16_t nlen = fm_le16(data + 16);
+                if ((uint32_t)18 + nlen <= dsz && nlen < 80) {
+                    char name[80];
+                    memcpy(name, data + 18, nlen);
+                    name[nlen] = '\0';
+                    if (strcmp(name, want) == 0) {
+                        free(node);
+                        return off;
+                    }
+                }
+            }
+        }
+        if (next_item(b, root_at, &node, &slot) != 0)
+            return 0;
+    }
+    free(node);
+    return 0;
+}
+
+static void *btrfs_open_view(const char *dev, const char *view, char *err, size_t errlen)
 {
     bt_fs *b = calloc(1, sizeof *b);
     uint8_t super[4096];
-    uint32_t nodesize;
-    uint32_t sys_size;
+    uint64_t want;
     if (!b) {
         snprintf(err, errlen, "out of memory");
         return NULL;
@@ -495,30 +563,80 @@ static void *btrfs_open(const char *dev, char *err, size_t errlen)
         free(b);
         return NULL;
     }
-    if (pread_full(b->fd, super, sizeof super, BT_SUPER) != 0 || memcmp(super + 64, "_BHRfS_M", 8) != 0) {
-        snprintf(err, errlen, "btrfs superblock was not found");
+    if (btrfs_load(b, super, err, errlen) != 0) {
         close(b->fd);
+        free(b->chunks);
         free(b);
         return NULL;
     }
-    nodesize = fm_le32(super + 148);
-    if (nodesize < 4096 || nodesize > 65536 || (nodesize & (nodesize - 1)) != 0) {
-        snprintf(err, errlen, "btrfs node size is not usable");
-        close(b->fd);
-        free(b);
-        return NULL;
-    }
-    b->nodesize = nodesize;
-    sys_size = fm_le32(super + 160);
-    if (sys_size > 2048 || 811u + sys_size > sizeof super || parse_chunks(b, super + 811, sys_size) != 0 ||
-        collect_chunks(b, fm_le64(super + 88)) != 0 || find_root(b, super) != 0) {
-        snprintf(err, errlen, "btrfs trees cannot be read");
+    want = btrfs_subvol_id(b, super, view);
+    if (want == 0 || find_root_id(b, super, want) != 0) {
+        snprintf(err, errlen, "btrfs subvolume cannot be read");
         close(b->fd);
         free(b->chunks);
         free(b);
         return NULL;
     }
     return b;
+}
+
+static void *btrfs_open(const char *dev, char *err, size_t errlen)
+{
+    return btrfs_open_view(dev, NULL, err, errlen);
+}
+
+int fm_btrfs_list(const char *dev, char names[][80], int max)
+{
+    bt_fs b;
+    uint8_t super[4096];
+    uint8_t *node = NULL;
+    uint32_t slot = 0;
+    uint64_t root_at;
+    int n = 0;
+    char err[128];
+
+    memset(&b, 0, sizeof b);
+    b.fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (b.fd < 0)
+        return 0;
+    err[0] = '\0';
+    if (btrfs_load(&b, super, err, sizeof err) != 0) {
+        close(b.fd);
+        free(b.chunks);
+        return 0;
+    }
+    if (n < max)
+        snprintf(names[n++], 80, "default");
+    root_at = fm_le64(super + 80);
+    if (search_leaf(&b, root_at, BT_FIRST_INO, BT_ROOT_ITEM, 0, &node, &slot) == 0) {
+        while (node && n < max) {
+            uint32_t nitems = fm_le32(node + 96);
+            uint64_t obj;
+            unsigned type;
+            uint64_t off;
+            if (slot >= nitems)
+                break;
+            leaf_key(node, slot, &obj, &type, &off);
+            if (obj >= BT_FIRST_INO && type == BT_ROOT_ITEM) {
+                int i;
+                int seen = 0;
+                char id[80];
+                snprintf(id, sizeof id, "%llu", (unsigned long long)obj);
+                for (i = 0; i < n; i++) {
+                    if (strcmp(names[i], id) == 0)
+                        seen = 1;
+                }
+                if (!seen)
+                    snprintf(names[n++], 80, "%s", id);
+            }
+            if (next_item(&b, root_at, &node, &slot) != 0)
+                break;
+        }
+        free(node);
+    }
+    close(b.fd);
+    free(b.chunks);
+    return n;
 }
 
 static void btrfs_close(void *priv)
@@ -559,6 +677,177 @@ static int btrfs_readdir(void *priv, const char *path, int (*cb)(void *, const c
     return scan_dir(b, ino, NULL, NULL, NULL, cb, user) == 0 ? 0 : -EIO;
 }
 
+static int lzo1x_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_len, size_t *got)
+{
+    size_t ip = 0;
+    size_t op = 0;
+    unsigned t;
+    if (in_len < 1)
+        return -1;
+    t = in[ip++];
+    if (t > 17) {
+        t -= 17;
+        if (t < 4)
+            goto match_small;
+        if (t > out_len || t > in_len - ip)
+            return -1;
+        memcpy(out, in + ip, t);
+        op = t;
+        ip += t;
+    }
+    for (;;) {
+        unsigned m_off;
+        unsigned m_len;
+        if (ip >= in_len)
+            return -1;
+        t = in[ip++];
+        if (t < 16) {
+            if (t == 0) {
+                while (ip < in_len && in[ip] == 0) {
+                    t += 255;
+                    ip++;
+                }
+                if (ip >= in_len)
+                    return -1;
+                t += 15 + in[ip++];
+            }
+            t += 3;
+            if (op + t > out_len || ip + t > in_len)
+                return -1;
+            memcpy(out + op, in + ip, t);
+            op += t;
+            ip += t;
+            if (ip >= in_len)
+                break;
+            t = in[ip++];
+            if (t < 16) {
+                if (ip >= in_len)
+                    return -1;
+                m_off = 0x0801u + (t >> 2) + ((unsigned)in[ip++] << 2);
+                m_len = 3;
+                goto copy_match;
+            }
+        }
+        for (;;) {
+            if (t >= 64) {
+                if (ip >= in_len)
+                    return -1;
+                m_off = 1 + ((t >> 2) & 7) + ((unsigned)in[ip++] << 3);
+                m_len = (t >> 5) + 1;
+            } else if (t >= 32) {
+                m_len = t & 31;
+                if (m_len == 0) {
+                    while (ip < in_len && in[ip] == 0) {
+                        m_len += 255;
+                        ip++;
+                    }
+                    if (ip >= in_len)
+                        return -1;
+                    m_len += 31 + in[ip++];
+                }
+                if (ip + 2 > in_len)
+                    return -1;
+                m_off = 1 + ((in[ip] | ((unsigned)in[ip + 1] << 8)) >> 2);
+                ip += 2;
+                m_len += 2;
+            } else if (t >= 16) {
+                m_off = (t & 8) << 11;
+                m_len = t & 7;
+                if (m_len == 0) {
+                    while (ip < in_len && in[ip] == 0) {
+                        m_len += 255;
+                        ip++;
+                    }
+                    if (ip >= in_len)
+                        return -1;
+                    m_len += 7 + in[ip++];
+                }
+                if (ip + 2 > in_len)
+                    return -1;
+                m_off += (in[ip] | ((unsigned)in[ip + 1] << 8)) >> 2;
+                ip += 2;
+                if (m_off == 0) {
+                    *got = op;
+                    return 0;
+                }
+                m_off += 0x4000;
+                m_len += 2;
+            } else {
+                if (ip >= in_len)
+                    return -1;
+                m_off = 1 + (t >> 2) + ((unsigned)in[ip++] << 2);
+                m_len = 2;
+            }
+copy_match:
+            if (m_off == 0 || m_off > op || op + m_len > out_len)
+                return -1;
+            while (m_len--) {
+                out[op] = out[op - m_off];
+                op++;
+            }
+            t &= 3;
+            if (t == 0)
+                break;
+match_small:
+            if (op + t > out_len || ip + t > in_len)
+                return -1;
+            memcpy(out + op, in + ip, t);
+            op += t;
+            ip += t;
+            if (ip >= in_len)
+                return -1;
+            t = in[ip++];
+        }
+    }
+    *got = op;
+    return 0;
+}
+
+static int lzo_btrfs(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_len, size_t *got)
+{
+    size_t ip = 0;
+    size_t op = 0;
+    if (in_len < 4)
+        return -1;
+    ip = 4;
+    while (ip + 4 <= in_len && op < out_len) {
+        uint32_t seglen = fm_le32(in + ip);
+        size_t chunk = 0;
+        ip += 4;
+        if (seglen == 0 || ip + seglen > in_len)
+            break;
+        if (lzo1x_decode(in + ip, seglen, out + op, out_len - op, &chunk) != 0)
+            return -1;
+        op += chunk;
+        ip += seglen;
+    }
+    *got = op;
+    return op ? 0 : -1;
+}
+
+static int decompress_extent(unsigned alg, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_len, size_t *got)
+{
+    if (alg == 1) {
+        uLongf destlen = (uLongf)out_len;
+        if (uncompress(out, &destlen, in, (uLong)in_len) != Z_OK)
+            return -1;
+        *got = (size_t)destlen;
+        return 0;
+    }
+    if (alg == 2)
+        return lzo_btrfs(in, in_len, out, out_len, got);
+#ifdef HAVE_ZSTD
+    if (alg == 3) {
+        size_t n = ZSTD_decompress(out, out_len, in, in_len);
+        if (ZSTD_isError(n))
+            return -1;
+        *got = n;
+        return 0;
+    }
+#endif
+    return -1;
+}
+
 static int read_extent_bytes(const bt_fs *b, const uint8_t *data, uint32_t dsz, uint64_t key_off, uint64_t pos,
                              uint8_t *dst, size_t n, size_t *took)
 {
@@ -578,18 +867,18 @@ static int read_extent_bytes(const bt_fs *b, const uint8_t *data, uint32_t dsz, 
             memcpy(dst, data + 21 + inside, *took);
             return 0;
         }
-        if (data[16] != 1 || ram == 0 || ram > 1024ull * 1024ull || inside >= ram)
+        if (ram == 0 || ram > 1024ull * 1024ull || inside >= ram)
             return -1;
         {
             uint8_t *plain = malloc((size_t)ram);
-            uLongf destlen = (uLongf)ram;
+            size_t destlen = 0;
             if (!plain)
                 return -1;
-            if (uncompress(plain, &destlen, data + 21, have) != Z_OK) {
+            if (decompress_extent(data[16], data + 21, have, plain, (size_t)ram, &destlen) != 0 || inside >= destlen) {
                 free(plain);
                 return -1;
             }
-            *took = (size_t)destlen - inside < n ? (size_t)destlen - inside : n;
+            *took = destlen - inside < n ? destlen - inside : n;
             memcpy(dst, plain + inside, *took);
             free(plain);
             return 0;
@@ -609,13 +898,13 @@ static int read_extent_bytes(const bt_fs *b, const uint8_t *data, uint32_t dsz, 
         uint64_t disk = fm_le64(data + 21) + fm_le64(data + 37) + inside;
         return read_logical(b, disk, dst, *took);
     }
-    if (data[16] != 1 || ram == 0 || ram > 1024ull * 1024ull)
+    if (ram == 0 || ram > 1024ull * 1024ull)
         return -1;
     {
         uint64_t disk_len = fm_le64(data + 29);
         uint8_t *comp;
         uint8_t *plain;
-        uLongf destlen = (uLongf)ram;
+        size_t destlen = 0;
         uint64_t skip = fm_le64(data + 37) + inside;
         if (disk_len == 0 || disk_len > 1024ull * 1024ull || skip >= ram)
             return -1;
@@ -627,12 +916,12 @@ static int read_extent_bytes(const bt_fs *b, const uint8_t *data, uint32_t dsz, 
             return -1;
         }
         if (read_logical(b, fm_le64(data + 21), comp, (size_t)disk_len) != 0 ||
-            uncompress(plain, &destlen, comp, (uLong)disk_len) != Z_OK || skip >= destlen) {
+            decompress_extent(data[16], comp, (size_t)disk_len, plain, (size_t)ram, &destlen) != 0 || skip >= destlen) {
             free(comp);
             free(plain);
             return -1;
         }
-        *took = (size_t)destlen - (size_t)skip < *took ? (size_t)destlen - (size_t)skip : *took;
+        *took = destlen - (size_t)skip < *took ? destlen - (size_t)skip : *took;
         memcpy(dst, plain + skip, *took);
         free(comp);
         free(plain);
@@ -785,6 +1074,10 @@ const char **fm_btrfs_names(void)
 void *fm_btrfs_open(const char *dev, char *err, size_t errlen)
 {
     return btrfs_open(dev, err, errlen);
+}
+void *fm_btrfs_open_named(const char *dev, const char *view, char *err, size_t errlen)
+{
+    return btrfs_open_view(dev, view, err, errlen);
 }
 void fm_btrfs_close(void *priv)
 {

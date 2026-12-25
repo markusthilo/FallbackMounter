@@ -211,114 +211,16 @@ int fm_loop_is_ro(const char *dev)
     return c == '1';
 }
 
-static void add_opt(char *dst, size_t dstlen, const char *opt)
-{
-    size_t n = strlen(dst);
-    if (n && n + 1 < dstlen) {
-        dst[n++] = ',';
-        dst[n] = '\0';
-    }
-    strncat(dst, opt, dstlen - strlen(dst) - 1);
-}
-
-static int do_mount(const char *type, const char *opts, const char *dev, const char *target, char *err, size_t errlen)
-{
-    char *argv[] = {"mount", "-t", (char *)type, "-o", (char *)opts, (char *)dev, (char *)target, NULL};
-    return fm_exec_ok(argv, NULL, err, errlen);
-}
-
 int fm_mount_fs(const char *dev, const char *target, const char *fstype, uid_t uid, gid_t gid,
                 int allow_exec, char *err, size_t errlen)
 {
-    char opts[512];
-    char idbuf[64];
-    const char *type = fstype;
-
-    opts[0] = '\0';
-    add_opt(opts, sizeof opts, "ro");
-    add_opt(opts, sizeof opts, "nosuid");
-    add_opt(opts, sizeof opts, "nodev");
-    add_opt(opts, sizeof opts, "noexec");
+    (void)dev;
+    (void)target;
+    (void)fstype;
+    (void)uid;
+    (void)gid;
     (void)allow_exec;
-    snprintf(idbuf, sizeof idbuf, "uid=%u,gid=%u,umask=022", (unsigned)uid, (unsigned)gid);
-
-    if (strcmp(fstype, "ext2") == 0 || strcmp(fstype, "ext3") == 0 || strcmp(fstype, "ext4") == 0) {
-        add_opt(opts, sizeof opts, "noload");
-    } else if (strcmp(fstype, "xfs") == 0) {
-        add_opt(opts, sizeof opts, "norecovery");
-        add_opt(opts, sizeof opts, "nouuid");
-    } else if (strcmp(fstype, "btrfs") == 0 || strcmp(fstype, "f2fs") == 0 ||
-               strcmp(fstype, "nilfs2") == 0) {
-        add_opt(opts, sizeof opts, "norecovery");
-    } else if (strcmp(fstype, "jfs") == 0) {
-        add_opt(opts, sizeof opts, "nointegrity");
-    } else if (strcmp(fstype, "reiserfs") == 0) {
-        add_opt(opts, sizeof opts, "nolog");
-    } else if (strcmp(fstype, "vfat") == 0) {
-        add_opt(opts, sizeof opts, "utf8");
-        add_opt(opts, sizeof opts, "shortname=mixed");
-        add_opt(opts, sizeof opts, "errors=continue");
-        add_opt(opts, sizeof opts, idbuf);
-    } else if (strcmp(fstype, "exfat") == 0) {
-        add_opt(opts, sizeof opts, "errors=continue");
-        add_opt(opts, sizeof opts, idbuf);
-    } else if (strcmp(fstype, "iso9660") == 0 || strcmp(fstype, "udf") == 0) {
-        add_opt(opts, sizeof opts, idbuf);
-    } else if (strcmp(fstype, "ufs") == 0) {
-        add_opt(opts, sizeof opts, "ufstype=ufs2");
-    }
-
-    if (strcmp(fstype, "ntfs") == 0 || strcmp(fstype, "ntfs3") == 0) {
-        char plain[512];
-        char ntfs3[512];
-        char ntfs3_force[512];
-        char fuse[512];
-        char fuse_sys[512];
-        snprintf(plain, sizeof plain, "ro,nosuid,nodev,noexec");
-        snprintf(ntfs3, sizeof ntfs3, "%s,%s,iocharset=utf8,showmeta", plain, idbuf);
-        snprintf(ntfs3_force, sizeof ntfs3_force, "%s,force", ntfs3);
-        snprintf(fuse, sizeof fuse, "%s,%s", plain, idbuf);
-        snprintf(fuse_sys, sizeof fuse_sys, "%s,show_sys_files", fuse);
-        /* force mounts a dirty volume. The device is read-only, so the dirty flag is not cleared. */
-        if (do_mount("ntfs3", ntfs3_force, dev, target, err, errlen) == 0)
-            return 0;
-        if (do_mount("ntfs3", ntfs3, dev, target, err, errlen) == 0)
-            return 0;
-        if (do_mount("ntfs-3g", fuse_sys, dev, target, err, errlen) == 0)
-            return 0;
-        if (do_mount("ntfs-3g", fuse, dev, target, err, errlen) == 0)
-            return 0;
-        if (fm_have_cmd("ntfs-3g")) {
-            char *ntfs[] = {"ntfs-3g", "-o", fuse, (char *)dev, (char *)target, NULL};
-            if (fm_exec_ok(ntfs, NULL, err, errlen) == 0)
-                return 0;
-        }
-        return -1;
-    }
-
-    if (do_mount(type, opts, dev, target, err, errlen) == 0)
-        return 0;
-    if (strcmp(fstype, "btrfs") == 0) {
-        char degraded[576];
-        snprintf(degraded, sizeof degraded, "%s,degraded", opts);
-        if (do_mount(type, degraded, dev, target, err, errlen) == 0)
-            return 0;
-    }
-    if (strcmp(fstype, "ufs") == 0) {
-        char *comma = strstr(opts, "ufstype=ufs2");
-        if (comma)
-            snprintf(comma, sizeof opts - (size_t)(comma - opts), "ufstype=44bsd");
-        if (do_mount(type, opts, dev, target, err, errlen) == 0)
-            return 0;
-    }
-    /* A filesystem-specific option the kernel does not know is not a reason to skip the volume.
-       The device stays read-only, so a replay cannot write the image. */
-    {
-        char plain[128];
-        snprintf(plain, sizeof plain, "ro,nosuid,nodev,noexec");
-        if (strcmp(opts, plain) != 0 && do_mount(type, plain, dev, target, err, errlen) == 0)
-            return 0;
-    }
+    snprintf(err, errlen, "kernel filesystem drivers are not used");
     return -1;
 }
 

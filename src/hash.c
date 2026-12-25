@@ -289,7 +289,14 @@ int fm_parse_hash_size(const char *text, uint64_t *out)
     }
     if (!digits)
         return -1;
-    if (*s == 'm' || *s == 'M') {
+    if (*s == 'k' || *s == 'K') {
+        mul = 1024ull;
+        s++;
+        if (*s == 'i' || *s == 'I')
+            s++;
+        if (*s == 'b' || *s == 'B')
+            s++;
+    } else if (*s == 'm' || *s == 'M') {
         mul = 1024ull * 1024ull;
         s++;
         if (*s == 'i' || *s == 'I')

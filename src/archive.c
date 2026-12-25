@@ -67,9 +67,10 @@ static void note_add(char *note, size_t nlen, const char *text)
     snprintf(note + n, nlen - n, ", then %s", text);
 }
 
-static int run_to(char *const argv[], int outfd, char *err, size_t errlen, int hide)
+static int run_to_in(char *const argv[], int outfd, char *err, size_t errlen, int hide, const char *stdin_text)
 {
     int ep[2];
+    int inpipe[2] = {-1, -1};
     pid_t pid;
     int st = 0;
     char msg[400];
@@ -79,10 +80,20 @@ static int run_to(char *const argv[], int outfd, char *err, size_t errlen, int h
         snprintf(err, errlen, "pipe: %s", strerror(errno));
         return -1;
     }
+    if (stdin_text && pipe2(inpipe, O_CLOEXEC) != 0) {
+        close(ep[0]);
+        close(ep[1]);
+        snprintf(err, errlen, "pipe: %s", strerror(errno));
+        return -1;
+    }
     pid = fork();
     if (pid < 0) {
         close(ep[0]);
         close(ep[1]);
+        if (inpipe[0] >= 0) {
+            close(inpipe[0]);
+            close(inpipe[1]);
+        }
         snprintf(err, errlen, "fork: %s", strerror(errno));
         return -1;
     }
@@ -96,13 +107,38 @@ static int run_to(char *const argv[], int outfd, char *err, size_t errlen, int h
                 dup2(devnull, STDOUT_FILENO);
         }
         dup2(ep[1], STDERR_FILENO);
-        devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
-        if (devnull >= 0)
-            dup2(devnull, STDIN_FILENO);
+        if (inpipe[0] >= 0) {
+            dup2(inpipe[0], STDIN_FILENO);
+        } else {
+            devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+            if (devnull >= 0)
+                dup2(devnull, STDIN_FILENO);
+        }
         execvp(argv[0], argv);
         _exit(127);
     }
     close(ep[1]);
+    if (inpipe[0] >= 0) {
+        size_t left;
+        const char *p;
+        close(inpipe[0]);
+        p = stdin_text;
+        left = strlen(stdin_text);
+        while (left) {
+            ssize_t w = write(inpipe[1], p, left);
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+            p += (size_t)w;
+            left -= (size_t)w;
+        }
+        if (write(inpipe[1], "\n", 1) < 0) {
+            /* The helper may already have closed stdin. */
+        }
+        close(inpipe[1]);
+    }
     while (n + 1 < sizeof msg) {
         ssize_t r = read(ep[0], msg + n, sizeof msg - 1 - n);
         if (r < 0) {
@@ -151,6 +187,11 @@ stderr_done:
     else
         snprintf(err, errlen, "%s failed", argv[0]);
     return -1;
+}
+
+static int run_to(char *const argv[], int outfd, char *err, size_t errlen, int hide)
+{
+    return run_to_in(argv, outfd, err, errlen, hide, NULL);
 }
 
 static int inflate_threads(const fm_mount_opts *opt)
@@ -361,7 +402,6 @@ static int reset_dir(const char *dest)
 
 static int try_7z(const char *src, const char *dest, const char *pass, int threads, char *err, size_t errlen)
 {
-    char passarg[600];
     char outarg[FM_PATH_MAX];
     char mt[32];
     char *argv[10];
@@ -378,17 +418,14 @@ static int try_7z(const char *src, const char *dest, const char *pass, int threa
     argv[n++] = "-y";
     argv[n++] = "-bd";
     argv[n++] = mt;
-    if (pass && pass[0]) {
-        snprintf(passarg, sizeof passarg, "-p%s", pass);
-        argv[n++] = passarg;
-    }
+    if (pass && pass[0])
+        argv[n++] = "-p";
     if (snprintf(outarg, sizeof outarg, "-o%s", dest) >= (int)sizeof outarg)
         return -1;
     argv[n++] = outarg;
     argv[n++] = (char *)src;
     argv[n] = NULL;
-    rc = run_to(argv, -1, err, errlen, pass && pass[0]);
-    memset(passarg, 0, sizeof passarg);
+    rc = run_to_in(argv, -1, err, errlen, pass && pass[0], pass && pass[0] ? pass : NULL);
     return rc;
 }
 
@@ -433,14 +470,14 @@ static int try_unrar(const char *src, const char *dest, const char *pass, int th
     argv[n++] = "-y";
     argv[n++] = mt;
     if (pass && pass[0])
-        snprintf(passarg, sizeof passarg, "-p%s", pass);
+        snprintf(passarg, sizeof passarg, "-p");
     else
         snprintf(passarg, sizeof passarg, "-p-");
     argv[n++] = passarg;
     argv[n++] = (char *)src;
     argv[n++] = (char *)dest;
     argv[n] = NULL;
-    rc = run_to(argv, -1, err, errlen, pass && pass[0]);
+    rc = run_to_in(argv, -1, err, errlen, pass && pass[0], pass && pass[0] ? pass : NULL);
     memset(passarg, 0, sizeof passarg);
     return rc;
 }
@@ -455,15 +492,11 @@ static int try_unzip(const char *src, const char *dest, const char *pass, int th
         return 1;
     argv[n++] = "unzip";
     argv[n++] = "-o";
-    if (pass && pass[0]) {
-        argv[n++] = "-P";
-        argv[n++] = (char *)pass;
-    }
     argv[n++] = "-d";
     argv[n++] = (char *)dest;
     argv[n++] = (char *)src;
     argv[n] = NULL;
-    return run_to(argv, -1, err, errlen, pass && pass[0]);
+    return run_to_in(argv, -1, err, errlen, pass && pass[0], pass && pass[0] ? pass : NULL);
 }
 
 static int try_tar(const char *src, const char *dest, const char *pass, int threads, char *err, size_t errlen)
@@ -1176,6 +1209,31 @@ static int ends_ci(const char *name, const char *suf)
             return 0;
     }
     return 1;
+}
+
+int fm_unknown_container(const char *path)
+{
+    static const char *exts[] = {".zip", ".7z",  ".rar", ".tar", ".gz",  ".tgz", ".bz2", ".xz",
+                                 ".lz4", ".zst", ".cab", ".iso", NULL};
+    struct stat st;
+    const char *base;
+    int i;
+
+    if (!path || !path[0] || fm_container_kind(path) != 0)
+        return 0;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 512)
+        return 0;
+    if (disk_signature(path))
+        return 1;
+    base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (disk_ext(base))
+        return 1;
+    for (i = 0; exts[i]; i++) {
+        if (ends_ci(base, exts[i]))
+            return 1;
+    }
+    return 0;
 }
 
 static void payload_name(const char *src, const char *fmt, char *out, size_t outlen)

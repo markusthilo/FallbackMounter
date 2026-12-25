@@ -133,9 +133,10 @@ int fm_ensure_root(int argc, char **argv)
 int fm_run_root(const char *const *args)
 {
     char exe[PATH_MAX];
-    const char *nav[96];
+    const char *nav[FM_PART_MAX * 2 + 24];
     int n = 0;
     int i;
+    int cap = (int)(sizeof nav / sizeof nav[0]) - 1;
     pid_t pid;
     int status = 1;
     if (self_exe(exe, sizeof exe) != 0)
@@ -147,8 +148,10 @@ int fm_run_root(const char *const *args)
         nav[n++] = "--";
     }
     nav[n++] = exe;
-    for (i = 0; args && args[i] && n < 94; i++)
+    for (i = 0; args && args[i] && n < cap; i++)
         nav[n++] = args[i];
+    if (args && args[i])
+        return 127;
     nav[n] = NULL;
     pid = fork();
     if (pid < 0)
@@ -236,14 +239,20 @@ int fm_mkdir_p(const char *path, mode_t mode)
         if (tmp[i] != '/')
             continue;
         tmp[i] = '\0';
-        if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
-            tmp[i] = '/';
-            return -1;
+        if (mkdir(tmp, mode) != 0) {
+            struct stat st;
+            if (errno != EEXIST || lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                tmp[i] = '/';
+                return -1;
+            }
         }
         tmp[i] = '/';
     }
-    if (mkdir(tmp, mode) != 0 && errno != EEXIST)
-        return -1;
+    if (mkdir(tmp, mode) != 0) {
+        struct stat st;
+        if (errno != EEXIST || lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode))
+            return -1;
+    }
     return 0;
 }
 
@@ -799,6 +808,104 @@ int fm_parse_region(const char *text, uint64_t *offset, uint64_t *length, int *p
     if (partno)
         *partno = part;
     return 0;
+}
+
+int fm_parse_part(const char *text, uint64_t *offset, int *partno, int *imageno, char *type, size_t typelen)
+{
+    char left[80];
+    const char *start;
+    const char *comma;
+    const char *fstype;
+    const char *spec;
+    size_t n;
+    uint64_t off = 0;
+    uint64_t len = 0;
+    int part = 0;
+    int image = 0;
+
+    if (!text || !offset || !partno || !type || typelen == 0)
+        return -1;
+    start = text;
+    while (*start == ' ' || *start == '\t')
+        start++;
+    comma = strchr(start, ',');
+    if (!comma || comma == start)
+        return -1;
+    n = (size_t)(comma - start);
+    while (n > 0 && (start[n - 1] == ' ' || start[n - 1] == '\t'))
+        n--;
+    if (n == 0 || n >= sizeof left)
+        return -1;
+    memcpy(left, start, n);
+    left[n] = '\0';
+    if (strchr(left, ':') || strchr(left, '+'))
+        return -1;
+    spec = left;
+    if ((spec[0] == 'i' || spec[0] == 'I') && isdigit((unsigned char)spec[1])) {
+        char *end = NULL;
+        long v = strtol(spec + 1, &end, 10);
+        if (!end || v < 1 || v > 99 || (*end != 'p' && *end != 'P'))
+            return -1;
+        image = (int)v;
+        spec = end;
+    }
+    fstype = comma + 1;
+    while (*fstype == ' ' || *fstype == '\t')
+        fstype++;
+    n = strlen(fstype);
+    while (n > 0 && (fstype[n - 1] == ' ' || fstype[n - 1] == '\t'))
+        n--;
+    if (n == 0 || n >= typelen || memchr(fstype, ',', n))
+        return -1;
+    if (fm_parse_region(spec, &off, &len, &part) != 0 || len != 0)
+        return -1;
+    *offset = off;
+    *partno = part;
+    if (imageno)
+        *imageno = image;
+    memcpy(type, fstype, n);
+    type[n] = '\0';
+    return 0;
+}
+
+void fm_image_stem(const char *path, char *out, size_t outlen)
+{
+    const char *base;
+    char raw[FM_NAME_MAX];
+    size_t n;
+    size_t i;
+
+    if (!out || outlen == 0)
+        return;
+    out[0] = '\0';
+    if (!path || !path[0]) {
+        snprintf(out, outlen, "image");
+        return;
+    }
+    base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    snprintf(raw, sizeof raw, "%s", base);
+    n = strlen(raw);
+    if (n >= 5 && raw[n - 5] == '.' && tolower((unsigned char)raw[n - 4]) == 'e' &&
+        tolower((unsigned char)raw[n - 3]) == 'x' && isdigit((unsigned char)raw[n - 2]) &&
+        isdigit((unsigned char)raw[n - 1])) {
+        raw[n - 5] = '\0';
+    } else if (n >= 4 && raw[n - 4] == '.') {
+        char kind = (char)tolower((unsigned char)raw[n - 3]);
+        if ((kind == 'e' || kind == 's') && isdigit((unsigned char)raw[n - 2]) &&
+            isdigit((unsigned char)raw[n - 1]))
+            raw[n - 4] = '\0';
+    }
+    for (i = 0; raw[i] && i + 1 < outlen; i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (isalnum(c) || c == '.' || c == '_' || c == '-')
+            out[i] = (char)c;
+        else
+            out[i] = '_';
+    }
+    out[i] = '\0';
+    if (!out[0])
+        snprintf(out, outlen, "image");
 }
 
 void fm_sanitize_name(const char *in, char *out, size_t outlen)

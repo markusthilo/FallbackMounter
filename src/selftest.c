@@ -300,9 +300,24 @@ static int test_detect_file(void)
                 fail(&errors, "cannot write an NTFS boot sector file");
             else if (fm_container_kind(path) != 0)
                 fail(&errors, "an NTFS $Boot file was treated as a disk image");
+            else if (fm_unknown_container(path) != 0)
+                fail(&errors, "an NTFS $Boot file was treated as an unknown container");
             if (fd >= 0)
                 close(fd);
         }
+    }
+    snprintf(path, sizeof path, "%s/secret.img", dir);
+    {
+        uint8_t blob[65536];
+        memset(blob, 0, sizeof blob);
+        memcpy(blob, "NOTADISK", 8);
+        f = fopen(path, "wb");
+        if (!f || fwrite(blob, 1, sizeof blob, f) != sizeof blob)
+            fail(&errors, "cannot write an unknown container file");
+        else if (fm_container_kind(path) != 0 || fm_unknown_container(path) != 1)
+            fail(&errors, "an unknown .img container was not recognized");
+        if (f)
+            fclose(f);
     }
     snprintf(path, sizeof path, "%s/disk.iso", dir);
     {
@@ -966,6 +981,23 @@ static int test_raid_superblock(void)
     disk[1024 + 57] = 0xef;
     disk[1024 + 96] = 0x40;
     {
+        uint64_t sectors = (uint64_t)N / 512ull;
+        uint64_t sb = ((sectors - 16ull) & ~7ull) * 512ull;
+        disk[sb] = 0xfc;
+        disk[sb + 1] = 0x4e;
+        disk[sb + 2] = 0x2b;
+        disk[sb + 3] = 0xa9;
+        disk[sb + 4] = 1;
+    }
+    fm_part_scan(blob_read, &b, N, &t);
+    if (strcmp(t.parts[0].fs_guess, "linux_raid_member") != 0)
+        fail(&errors, "metadata 1.0 member was mounted as the filesystem it contains");
+
+    memset(disk, 0, N);
+    disk[1024 + 56] = 0x53;
+    disk[1024 + 57] = 0xef;
+    disk[1024 + 96] = 0x40;
+    {
         uint64_t sb = (N & ~(65536ull - 1)) - 65536;
         disk[sb] = 0xfc;
         disk[sb + 1] = 0x4e;
@@ -974,7 +1006,7 @@ static int test_raid_superblock(void)
     }
     fm_part_scan(blob_read, &b, N, &t);
     if (strcmp(t.parts[0].fs_guess, "linux_raid_member") != 0)
-        fail(&errors, "metadata 1.0 member was mounted as the filesystem it contains");
+        fail(&errors, "metadata 0.90 member was mounted as the filesystem it contains");
 
     memset(disk, 0, N);
     memcpy(disk + 3, "NTFS    ", 8);
@@ -1018,6 +1050,39 @@ static int test_parse_region(void)
         fm_parse_region("b", &off, &len, &part) == 0 || fm_parse_region("4b", &off, &len, &part) == 0 ||
         fm_parse_region("p2:p3", &off, &len, &part) == 0)
         fail(&errors, "a bad offset was accepted");
+    {
+        char type[32];
+        int image = 0;
+        if (fm_parse_part("p1,ntfs", &off, &part, &image, type, sizeof type) != 0 || part != 1 || off != 0 ||
+            image != 0 || strcmp(type, "ntfs") != 0)
+            fail(&errors, "p1,ntfs was not parsed");
+        if (fm_parse_part("2048,fat32", &off, &part, &image, type, sizeof type) != 0 || off != 2048 || part != 0 ||
+            strcmp(type, "fat32") != 0)
+            fail(&errors, "2048,fat32 was not parsed");
+        if (fm_parse_part("0x100,vfat", &off, &part, &image, type, sizeof type) != 0 || off != 0x100 || part != 0)
+            fail(&errors, "a hex -p offset was not parsed");
+        if (fm_parse_part("b20,ext4", &off, &part, &image, type, sizeof type) != 0 || off != 20ull * 512ull || part != 0)
+            fail(&errors, "b20 was not block 20");
+        if (fm_parse_part("p2, ntfs", &off, &part, &image, type, sizeof type) != 0 || part != 2 ||
+            strcmp(type, "ntfs") != 0)
+            fail(&errors, "spaces around -p TYPE were not accepted");
+        if (fm_parse_part("p1,auto", &off, &part, &image, type, sizeof type) != 0 || part != 1 ||
+            strcmp(type, "auto") != 0)
+            fail(&errors, "p1,auto was not parsed");
+        if (fm_parse_part("i1p1,fat32", &off, &part, &image, type, sizeof type) != 0 || image != 1 || part != 1 ||
+            strcmp(type, "fat32") != 0)
+            fail(&errors, "i1p1,fat32 was not parsed");
+        if (fm_parse_part("i2p1,ntfs", &off, &part, &image, type, sizeof type) != 0 || image != 2 || part != 1 ||
+            strcmp(type, "ntfs") != 0)
+            fail(&errors, "i2p1,ntfs was not parsed");
+        if (fm_parse_part("p1", &off, &part, &image, type, sizeof type) == 0 ||
+            fm_parse_part("p1,", &off, &part, &image, type, sizeof type) == 0 ||
+            fm_parse_part(",ntfs", &off, &part, &image, type, sizeof type) == 0 ||
+            fm_parse_part("1M:32M,ext4", &off, &part, &image, type, sizeof type) == 0 ||
+            fm_parse_part("p0,ntfs", &off, &part, &image, type, sizeof type) == 0 ||
+            fm_parse_part("i0p1,ntfs", &off, &part, &image, type, sizeof type) == 0)
+            fail(&errors, "a bad -p value was accepted");
+    }
     return errors;
 }
 
@@ -1875,9 +1940,11 @@ static int test_volfs(void)
     const uint32_t zsize = 8u << 20;
 
     if (!fm_volfs_supports("ext4") || !fm_volfs_supports("ntfs") || !fm_volfs_supports("vfat") ||
+        !fm_volfs_supports("fat32") ||
         !fm_volfs_supports("exfat") || !fm_volfs_supports("iso9660") || !fm_volfs_supports("zfs_member") ||
         !fm_volfs_supports("btrfs") || !fm_volfs_supports("xfs") || !fm_volfs_supports("f2fs") ||
-        !fm_volfs_supports("minix") || !fm_volfs_supports("jfs") || !fm_volfs_supports("squashfs"))
+        !fm_volfs_supports("minix") || !fm_volfs_supports("jfs") || !fm_volfs_supports("squashfs") ||
+        !fm_volfs_supports("apfs"))
         fail(&errors, "a supported filesystem was not recognized");
     if (fm_volfs_supports("refs"))
         fail(&errors, "a filesystem without a reader was reported as supported");
@@ -2037,6 +2104,119 @@ static int test_volfs(void)
             rmdir(dir);
         }
     }
+    if (system("command -v mkfs.ntfs >/dev/null 2>&1") == 0) {
+        char dir[] = "/tmp/fm-ntsrc-XXXXXX";
+        char image[] = "/tmp/fm-ntfs-XXXXXX";
+        char cmd[512];
+        int ifd;
+        if (mkdtemp(dir) && (ifd = mkstemp(image)) >= 0) {
+            char hello[256];
+            snprintf(hello, sizeof hello, "%s/hello.txt", dir);
+            if (ftruncate(ifd, 32 * 1024 * 1024) == 0 && fm_write_text(hello, "hello", 0644) == 0) {
+                snprintf(cmd, sizeof cmd, "mkfs.ntfs -F -Q -q %s >/dev/null 2>&1", image);
+                if (system(cmd) == 0) {
+                    snprintf(cmd, sizeof cmd, "ntfscp -q %s %s hello.txt >/dev/null 2>&1", image, hello);
+                    if (system(cmd) == 0 && fm_volfs_open("ntfs", image, &fs, err, sizeof err) == 0) {
+                        expect_hello(fs, "hello.txt", &errors, "NTFS file written by ntfscp was not hello");
+                        fm_volfs_close(fs);
+                        fs = NULL;
+                    }
+                }
+            }
+            close(ifd);
+            unlink(image);
+            unlink(hello);
+            rmdir(dir);
+        }
+    }
+    {
+        static const char *types[] = {"ext4", "ntfs", "apfs", "vfat", "exfat", "iso9660", "btrfs",
+                                      "xfs", "f2fs", "jfs", "squashfs", "minix", "zfs_member", NULL};
+        char junk[] = "/tmp/fm-junk-XXXXXX";
+        int jfd;
+        int t;
+        uint8_t buf[8192];
+        if ((jfd = mkstemp(junk)) >= 0) {
+            memset(buf, 0xa5, sizeof buf);
+            if (write(jfd, buf, sizeof buf) == (ssize_t)sizeof buf) {
+                close(jfd);
+                for (t = 0; types[t]; t++) {
+                    fs = NULL;
+                    if (fm_volfs_open(types[t], junk, &fs, err, sizeof err) == 0) {
+                        fail(&errors, "garbage bytes were accepted as a filesystem");
+                        fm_volfs_close(fs);
+                        fs = NULL;
+                    }
+                }
+            } else {
+                close(jfd);
+            }
+            unlink(junk);
+        }
+    }
+    if (system("command -v mkfs.ext4 >/dev/null 2>&1") == 0) {
+        char dir[] = "/tmp/fm-extbad-XXXXXX";
+        char image[] = "/tmp/fm-extbadimg-XXXXXX";
+        char cmd[512];
+        int ifd;
+        if (mkdtemp(dir) && (ifd = mkstemp(image)) >= 0) {
+            char hello[256];
+            snprintf(hello, sizeof hello, "%s/hello.txt", dir);
+            if (ftruncate(ifd, 32 * 1024 * 1024) == 0 && fm_write_text(hello, "hello", 0644) == 0) {
+                snprintf(cmd, sizeof cmd, "mkfs.ext4 -F -q -d %s %s >/dev/null 2>&1", dir, image);
+                if (system(cmd) == 0) {
+                    uint8_t smash[4096];
+                    memset(smash, 0xff, sizeof smash);
+                    if (pwrite(ifd, smash, sizeof smash, 16 * 1024 * 1024) == (ssize_t)sizeof smash &&
+                        fm_volfs_open("ext4", image, &fs, err, sizeof err) == 0) {
+                        expect_hello(fs, "hello.txt", &errors,
+                                     "ext4 file was lost after unrelated bytes were damaged");
+                        fm_volfs_close(fs);
+                        fs = NULL;
+                    } else {
+                        fail(&errors, "damaged ext4 volume could not be opened");
+                    }
+                }
+            }
+            close(ifd);
+            unlink(image);
+            unlink(hello);
+            rmdir(dir);
+        }
+    }
+    if (system("command -v mkfs.ntfs >/dev/null 2>&1") == 0) {
+        char dir[] = "/tmp/fm-ntbad-XXXXXX";
+        char image[] = "/tmp/fm-ntbadimg-XXXXXX";
+        char cmd[512];
+        int ifd;
+        if (mkdtemp(dir) && (ifd = mkstemp(image)) >= 0) {
+            char hello[256];
+            snprintf(hello, sizeof hello, "%s/hello.txt", dir);
+            if (ftruncate(ifd, 32 * 1024 * 1024) == 0 && fm_write_text(hello, "hello", 0644) == 0) {
+                snprintf(cmd, sizeof cmd, "mkfs.ntfs -F -Q -q %s >/dev/null 2>&1", image);
+                if (system(cmd) == 0) {
+                    snprintf(cmd, sizeof cmd, "ntfscp -q %s %s hello.txt >/dev/null 2>&1", image, hello);
+                    if (system(cmd) == 0) {
+                        uint8_t smash[4096];
+                        memset(smash, 0xff, sizeof smash);
+                        if (pwrite(ifd, smash, sizeof smash, 16 * 1024 * 1024) == (ssize_t)sizeof smash &&
+                            fm_volfs_open("ntfs", image, &fs, err, sizeof err) == 0) {
+                            expect_hello(fs, "hello.txt", &errors,
+                                         "NTFS file was lost after unrelated bytes were damaged");
+                            fm_volfs_close(fs);
+                            fs = NULL;
+                        } else {
+                            fail(&errors, "damaged NTFS volume could not be opened");
+                        }
+                    }
+                }
+            }
+            close(ifd);
+            unlink(image);
+            unlink(hello);
+            rmdir(dir);
+        }
+    }
     return errors;
 }
 
@@ -2112,7 +2292,9 @@ static int test_file_hash(void)
         fail(&errors, "1GiB was not one gibibyte");
     if (fm_parse_hash_size("0", &n) != 0 || n != 0)
         fail(&errors, "0 was not accepted as a hash limit");
-    if (fm_parse_hash_size("1K", &n) == 0 || fm_parse_hash_size("1Mx", &n) == 0 || fm_parse_hash_size("", &n) == 0)
+    if (fm_parse_hash_size("1K", &n) != 0 || n != 1024ull)
+        fail(&errors, "1K was not one kibibyte");
+    if (fm_parse_hash_size("1Mx", &n) == 0 || fm_parse_hash_size("", &n) == 0)
         fail(&errors, "a hash size with the wrong suffix was accepted");
     return errors;
 }
@@ -2126,6 +2308,161 @@ static int test_recovery_password(void)
         fail(&errors, "a 48-digit BitLocker recovery password was not recognized");
     if (fm_recovery_password("alpha-pass") || fm_recovery_password("111111-222222"))
         fail(&errors, "a short password was treated as a BitLocker recovery password");
+    return errors;
+}
+
+static int test_lost_and_raid(void)
+{
+    enum { N = 12 * 1024 * 1024 };
+    uint8_t *disk = calloc(1, N);
+    struct blob b;
+    fm_part_table t;
+    int errors = 0;
+    uint8_t *hdr;
+    uint8_t *ent;
+    char dir[] = "/tmp/fmnt-raid-XXXXXX";
+    char a[256];
+    char bpath[256];
+    char cpath[256];
+    char spec[256];
+    int fd;
+    fm_raid *raid = NULL;
+    fm_raid_geo geo;
+    uint8_t left[32768];
+    uint8_t right[32768];
+    uint8_t out[4096];
+    char err[FM_ERR_MAX];
+    int i;
+
+    if (!disk)
+        return fail(&errors, "out of memory");
+    b.data = disk;
+    b.len = N;
+    memcpy(disk + 8 * 1024 * 1024 + 3, "NTFS    ", 8);
+    disk[8 * 1024 * 1024 + 510] = 0x55;
+    disk[8 * 1024 * 1024 + 511] = 0xaa;
+    fm_part_scan(blob_read, &b, N, &t);
+    {
+        int found = 0;
+        for (i = 0; i < t.nparts; i++) {
+            if (t.parts[i].start == 8ull * 1024 * 1024 && strcmp(t.parts[i].fs_guess, "ntfs") == 0)
+                found = 1;
+        }
+        if (!found)
+            fail(&errors, "lost NTFS beyond the first 4 MiB was missed");
+    }
+
+    memset(disk, 0, N);
+    hdr = disk + N - 512;
+    memcpy(hdr, "EFI PART", 8);
+    {
+        uint64_t last = (uint64_t)(N / 512) - 1;
+        int k;
+        for (k = 0; k < 8; k++)
+            hdr[24 + k] = (uint8_t)((last >> (8 * k)) & 0xff);
+        hdr[32] = 1;
+    }
+    hdr[72] = 2;
+    hdr[80] = 1;
+    hdr[84] = 128;
+    ent = disk + 1024;
+    write_guid(ent, "0fc63daf848347728e793d69d8477de4");
+    ent[32] = 0x00;
+    ent[33] = 0x08;
+    ent[40] = 0xff;
+    ent[41] = 0x0f;
+    fm_part_scan(blob_read, &b, N, &t);
+    if (strcmp(t.scheme, "gpt") != 0 || t.nparts < 1)
+        fail(&errors, "GPT backup header was not used");
+    free(disk);
+
+    if (!mkdtemp(dir))
+        return errors + fail(&errors, "cannot create RAID fixture directory");
+    snprintf(a, sizeof a, "%s/a", dir);
+    snprintf(bpath, sizeof bpath, "%s/b", dir);
+    snprintf(cpath, sizeof cpath, "%s/c", dir);
+    snprintf(spec, sizeof spec, "%s/spec", dir);
+    for (i = 0; i < 16384; i++) {
+        left[i] = (uint8_t)(i * 3);
+        right[i] = (uint8_t)(i * 3);
+    }
+    fd = open(a, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || write(fd, left, 4096) != 4096) {
+        if (fd >= 0)
+            close(fd);
+        fail(&errors, "cannot write RAID member");
+        return errors;
+    }
+    close(fd);
+    fd = open(bpath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || write(fd, right, 4096) != 4096) {
+        if (fd >= 0)
+            close(fd);
+        fail(&errors, "cannot write RAID mirror");
+        return errors;
+    }
+    close(fd);
+    memset(&geo, 0, sizeof geo);
+    geo.level = 1;
+    geo.chunk = 65536;
+    geo.raid_disks = 2;
+    geo.data_size = 4096;
+    {
+        const char *members[2] = {a, bpath};
+        if (fm_raid_write_spec(spec, &geo, members, 2, err, sizeof err) != 0 ||
+            fm_raid_open_spec(spec, &raid, err, sizeof err) != 0 || fm_raid_pread(raid, out, sizeof out, 0) != 0 ||
+            memcmp(out, left, 4096) != 0)
+            fail(&errors, "RAID-1 reconstruction did not return the member bytes");
+        fm_raid_close(raid);
+        raid = NULL;
+    }
+    {
+        uint8_t third[32768];
+        for (i = 0; i < 32768; i++) {
+            left[i] = (uint8_t)i;
+            right[i] = (uint8_t)(i ^ 0x5a);
+            third[i] = (uint8_t)(i * 7);
+        }
+        fd = open(a, O_WRONLY | O_TRUNC, 0600);
+        if (fd >= 0) {
+            write(fd, left, 32768);
+            close(fd);
+        }
+        fd = open(bpath, O_WRONLY | O_TRUNC, 0600);
+        if (fd >= 0) {
+            write(fd, right, 32768);
+            close(fd);
+        }
+        fd = open(cpath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) {
+            write(fd, third, 32768);
+            close(fd);
+        }
+        geo.level = 5;
+        geo.layout = 2;
+        geo.chunk = 4096;
+        geo.raid_disks = 3;
+        geo.data_size = 32768;
+        {
+            const char *members[3] = {a, bpath, "missing"};
+            uint8_t expect[4096];
+            /* Linux left-symmetric RAID-5: stripe 2, data index 1 lands on disk 2.
+               With that member missing, the chunk is the XOR of disks 0 and 1. */
+            for (i = 0; i < 4096; i++)
+                expect[i] = (uint8_t)(left[8192 + i] ^ right[8192 + i]);
+            if (fm_raid_write_spec(spec, &geo, members, 3, err, sizeof err) != 0 ||
+                fm_raid_open_spec(spec, &raid, err, sizeof err) != 0)
+                fail(&errors, "RAID-5 reconstruction spec did not open");
+            else if (fm_raid_pread(raid, out, 4096, 20480) != 0 || memcmp(out, expect, 4096) != 0)
+                fail(&errors, "RAID-5 with a missing member did not reconstruct");
+            fm_raid_close(raid);
+        }
+        unlink(cpath);
+    }
+    unlink(a);
+    unlink(bpath);
+    unlink(spec);
+    rmdir(dir);
     return errors;
 }
 
@@ -2150,6 +2487,7 @@ int fm_selftest(void)
     errors += test_volfs();
     errors += test_file_hash();
     errors += test_recovery_password();
+    errors += test_lost_and_raid();
     if (errors == 0)
         printf("self-test passed\n");
     else

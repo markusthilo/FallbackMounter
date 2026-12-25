@@ -73,9 +73,13 @@ static int bit_set(const uint8_t *bm, uint32_t bit)
 
 static uint32_t extra_bytes(const uint8_t *ino)
 {
-    if (ino[3] & 0x20)
-        return fm_le16(ino + F2_ADDR);
-    return 0;
+    uint32_t extra;
+    if (!(ino[3] & 0x20))
+        return 0;
+    extra = fm_le16(ino + F2_ADDR);
+    if (extra > F2_BLK - F2_ADDR - 4)
+        return 0;
+    return extra;
 }
 
 static uint32_t xattr_addrs(const uint8_t *ino)
@@ -89,12 +93,19 @@ static uint32_t xattr_addrs(const uint8_t *ino)
 
 static uint32_t *addr_ptr(const uint8_t *ino, uint32_t index)
 {
-    return (uint32_t *)(uintptr_t)(ino + F2_ADDR + extra_bytes(ino) + (xattr_addrs(ino) + index) * 4);
+    uint32_t off = F2_ADDR + extra_bytes(ino) + (xattr_addrs(ino) + index) * 4;
+    if (off + 4 > F2_BLK)
+        return NULL;
+    return (uint32_t *)(uintptr_t)(ino + off);
 }
 
 static uint32_t data_addr(const uint8_t *ino, uint32_t index)
 {
-    uint32_t addr = fm_le32((const uint8_t *)addr_ptr(ino, index));
+    uint32_t *p = addr_ptr(ino, index);
+    uint32_t addr;
+    if (!p)
+        return 0;
+    addr = fm_le32((const uint8_t *)p);
     if (addr == 0 || addr == 0xffffffffu)
         return 0;
     return addr;
@@ -164,6 +175,8 @@ static int dir_slots(int inline_dir, const uint8_t *ino, int *max, int *bitmap, 
         *max = entries;
         *bitmap = (entries + 7) / 8;
         *reserved = (int)bytes - ((11 + 8) * entries + *bitmap);
+        if (F2_INLINE + extra_bytes(ino) + bytes > F2_BLK)
+            return -1;
         *base = ino + F2_INLINE + extra_bytes(ino);
         return 0;
     }
@@ -186,6 +199,8 @@ static int dir_find_block(const uint8_t *base, int max, int bitmap, int reserved
             continue;
         nlen = fm_le16(ents + (size_t)i * 11 + 8);
         if (nlen == 0 || nlen >= F2_NAME)
+            continue;
+        if ((size_t)(names - base) + (size_t)i * 8 + nlen > F2_BLK)
             continue;
         memcpy(ent, names + (size_t)i * 8, nlen);
         ent[nlen] = '\0';
@@ -280,6 +295,8 @@ static int read_bytes(const f2_fs *f, const uint8_t *ino, uint64_t pos, void *bu
         n = (size_t)(size - pos);
     if (ino[3] & 0x02) {
         const uint8_t *src = ino + F2_INLINE + extra_bytes(ino);
+        if (F2_INLINE + extra_bytes(ino) + pos + n > F2_BLK)
+            return -1;
         memcpy(dst, src + pos, n);
         *got = n;
         return 0;
@@ -337,6 +354,8 @@ static int each_dir(const uint8_t *base, int max, int bitmap, int reserved, int 
             continue;
         nlen = fm_le16(ents + (size_t)i * 11 + 8);
         if (nlen == 0 || nlen >= F2_NAME)
+            continue;
+        if ((size_t)(names - base) + (size_t)i * 8 + nlen > F2_BLK)
             continue;
         memcpy(ent, names + (size_t)i * 8, nlen);
         ent[nlen] = '\0';
@@ -569,7 +588,16 @@ static void *f2_open(const char *dev, char *err, size_t errlen)
         return NULL;
     }
     f->fd = fd;
-    f->bps = 1u << fm_le32(sb + 20);
+    {
+        uint32_t log_bps = fm_le32(sb + 20);
+        if (log_bps >= 32) {
+            close(fd);
+            free(f);
+            snprintf(err, errlen, "f2fs filesystem cannot be read");
+            return NULL;
+        }
+        f->bps = 1u << log_bps;
+    }
     f->cp = fm_le32(sb + 76);
     f->nat = fm_le32(sb + 84);
     f->root = fm_le32(sb + 96);

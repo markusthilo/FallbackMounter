@@ -7,7 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define XFS_MAX_EXT 48
+#define XFS_MAX_EXT 256
 #define XFS_NAME 256
 
 typedef struct xfs_ext {
@@ -419,7 +419,7 @@ static int sf_readdir(const xfs_fs *x, const uint8_t *ino, int (*cb)(void *, con
             return -EIO;
         memcpy(ent, p + 3, (size_t)nlen);
         ent[nlen] = '\0';
-        if (cb(user, ent) != 0)
+        if (strcmp(ent, ".") != 0 && strcmp(ent, "..") != 0 && cb(user, ent) != 0)
             return 0;
         p += 3 + nlen + fsz + inosz;
     }

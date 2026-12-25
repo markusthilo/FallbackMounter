@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,12 @@ static void consider_file(const char *path, int depth);
 static void dig_tree(const char *dir, int depth);
 static int worker_count(void);
 static void say(const char *line);
+static void note(const fm_mount_opts *opt, const char *line);
+static int ewf_leaf(const char *name, const char **leaf);
+static int export_pair(const char *dest, const char *name, char *content, size_t clen, char *meta, size_t mlen);
+static int volumes_file(const char *stage, char *out, size_t outlen);
+static int opened_content_dir(const char *parent, const char *name);
+static int make_export_dir(const char *path);
 
 struct name_list {
     char **v;
@@ -811,13 +818,15 @@ static int hash_file(const char *path, uint64_t limit, int *hashed, char md5[33]
     md5[0] = '\0';
     sha1[0] = '\0';
     *skip = NULL;
-    if (stat(path, &st) != 0)
+    if (lstat(path, &st) != 0)
+        return -1;
+    if (S_ISLNK(st.st_mode))
         return -1;
     if ((uint64_t)st.st_size > limit) {
         *skip = "larger than the hash limit";
         return 0;
     }
-    fd = open(path, O_RDONLY | O_CLOEXEC);
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
         return -1;
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
@@ -1117,6 +1126,473 @@ static int publish_carved(const char *content, const char *meta, uint64_t max_ha
     if (rc == 0)
         unlink(manpath);
     return 0;
+}
+
+static int carving_wanted(const fm_mount_opts *opt)
+{
+    return !opt || !opt->no_carving;
+}
+
+static int copying_wanted(const fm_mount_opts *opt)
+{
+    return !opt || !opt->carving_only;
+}
+
+static uint64_t export_hash_limit(const fm_mount_opts *opt)
+{
+    return opt && opt->max_hash_set ? opt->max_hash : (1024ull * 1024ull * 1024ull);
+}
+
+static int carve_into(const char *source, const char *content, const char *meta, const fm_mount_opts *opt,
+                      const char *sigfile, fm_carve_progress_fn on_progress, void *progress_ctx, fm_export_report *rep,
+                      char *err, size_t errlen)
+{
+    fm_carve_report crep;
+    char msg[FM_PATH_MAX + 64];
+
+    memset(&crep, 0, sizeof crep);
+    snprintf(msg, sizeof msg, "carving %s into %s", source, content);
+    note(opt, msg);
+    err[0] = '\0';
+    if (fm_carve(source, content, sigfile, NULL, on_progress, progress_ctx, &crep, opt, err, errlen) != 0)
+        return -1;
+    if (publish_carved(content, meta, export_hash_limit(opt), crep.version, err, errlen) != 0)
+        return -1;
+    if (rep) {
+        rep->carved_files += crep.files;
+        if (!rep->carve_version[0])
+            snprintf(rep->carve_version, sizeof rep->carve_version, "%s", crep.version);
+    }
+    return 0;
+}
+
+static int carved_pair(const char *dest, const char *name, char *content, size_t clen, char *meta, size_t mlen)
+{
+    const char *leaf = NULL;
+    if (ewf_leaf(name, &leaf)) {
+        if (snprintf(content, clen, "%s/%.*s_content_%s_carved", dest, 32, name, leaf) >= (int)clen)
+            return -1;
+        if (snprintf(meta, mlen, "%s/%.*s_meta_%s_carved", dest, 32, name, leaf) >= (int)mlen)
+            return -1;
+        return 0;
+    }
+    if (name && strncmp(name, "span_", 5) == 0 && name[5]) {
+        if (snprintf(content, clen, "%s/span_content_%s_carved", dest, name + 5) >= (int)clen)
+            return -1;
+        if (snprintf(meta, mlen, "%s/span_meta_%s_carved", dest, name + 5) >= (int)mlen)
+            return -1;
+        return 0;
+    }
+    if (snprintf(content, clen, "%s/content-%s-carved", dest, name) >= (int)clen)
+        return -1;
+    if (snprintf(meta, mlen, "%s/meta-%s-carved", dest, name) >= (int)mlen)
+        return -1;
+    return 0;
+}
+
+static int carve_published_volumes(const char *stage, const char *dest, const fm_mount_opts *opt, const char *sigfile,
+                                   fm_carve_progress_fn on_progress, void *progress_ctx, fm_export_report *rep, char *err,
+                                   size_t errlen)
+{
+    char path[FM_PATH_MAX];
+    FILE *fp;
+    char *line = NULL;
+    size_t cap = 0;
+    int rc = 0;
+
+    if (volumes_file(stage, path, sizeof path) != 0) {
+        snprintf(err, errlen, "cannot find the prepared volumes");
+        return -1;
+    }
+    fp = fopen(path, "r");
+    if (!fp)
+        return 0;
+    while (getline(&line, &cap, fp) >= 0) {
+        char *name;
+        char *kind;
+        char *fstype;
+        char *spec;
+        char *tab;
+        char content[FM_PATH_MAX];
+        char meta[FM_PATH_MAX];
+        name = line;
+        tab = strchr(name, '\t');
+        if (!tab)
+            continue;
+        *tab = '\0';
+        kind = tab + 1;
+        tab = strchr(kind, '\t');
+        if (!tab)
+            continue;
+        *tab = '\0';
+        fstype = tab + 1;
+        tab = strchr(fstype, '\t');
+        if (!tab)
+            continue;
+        *tab = '\0';
+        spec = tab + 1;
+        tab = strchr(spec, '\n');
+        if (tab)
+            *tab = '\0';
+        tab = strchr(spec, '\r');
+        if (tab)
+            *tab = '\0';
+        if (!name[0] || !spec[0] || strcmp(kind, "fs") != 0)
+            continue;
+        if (carved_pair(dest, name, content, sizeof content, meta, sizeof meta) != 0) {
+            snprintf(err, errlen, "destination path is too long");
+            rc = -1;
+            break;
+        }
+        if (carve_into(spec, content, meta, opt, sigfile, on_progress, progress_ctx, rep, err, errlen) != 0) {
+            rc = -1;
+            break;
+        }
+    }
+    free(line);
+    fclose(fp);
+    return rc;
+}
+
+static int claim_carved_dir(const char *file, char *out, size_t outlen)
+{
+    int n;
+    for (n = 0; n < 1000; n++) {
+        struct stat st;
+        if (n == 0) {
+            if (snprintf(out, outlen, "%s.carved", file) >= (int)outlen)
+                return -1;
+        } else if (snprintf(out, outlen, "%s.carved%d", file, n) >= (int)outlen) {
+            return -1;
+        }
+        if (lstat(out, &st) != 0)
+            return make_export_dir(out);
+    }
+    return -1;
+}
+
+static int carve_unknown_file(const char *path, const fm_mount_opts *opt, const char *sigfile,
+                              fm_carve_progress_fn on_progress, void *progress_ctx, fm_export_report *rep, char *err,
+                              size_t errlen)
+{
+    char content[FM_PATH_MAX];
+    char meta[FM_PATH_MAX];
+
+    if (!fm_unknown_container(path))
+        return 0;
+    if (claim_carved_dir(path, content, sizeof content) != 0) {
+        snprintf(err, errlen, "cannot create a carved directory beside %s", path);
+        return -1;
+    }
+    if (snprintf(meta, sizeof meta, "%s-meta", content) >= (int)sizeof meta) {
+        snprintf(err, errlen, "destination path is too long");
+        return -1;
+    }
+    return carve_into(path, content, meta, opt, sigfile, on_progress, progress_ctx, rep, err, errlen);
+}
+
+static int skip_export_dir(const char *name)
+{
+    if (!name)
+        return 1;
+    if (strstr(name, ".carved"))
+        return 1;
+    return 0;
+}
+
+static int carve_unknown_tree(const char *dir, const fm_mount_opts *opt, const char *sigfile,
+                              fm_carve_progress_fn on_progress, void *progress_ctx, fm_export_report *rep, char *err,
+                              size_t errlen)
+{
+    DIR *d;
+    struct dirent *de;
+    char **names = NULL;
+    int nnames = 0;
+    int cap = 0;
+    int i;
+    int rc = 0;
+
+    if (!dir)
+        return 0;
+    d = opendir(dir);
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL) {
+        char *copy;
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        if (nnames == cap) {
+            int next = cap ? cap * 2 : 16;
+            char **nv = realloc(names, (size_t)next * sizeof *nv);
+            if (!nv)
+                break;
+            names = nv;
+            cap = next;
+        }
+        copy = strdup(de->d_name);
+        if (!copy)
+            break;
+        names[nnames++] = copy;
+    }
+    closedir(d);
+    for (i = 0; rc == 0 && i < nnames; i++) {
+        char path[FM_PATH_MAX];
+        struct stat st;
+        if (snprintf(path, sizeof path, "%s/%s", dir, names[i]) >= (int)sizeof path) {
+            free(names[i]);
+            continue;
+        }
+        if (lstat(path, &st) != 0 || S_ISLNK(st.st_mode)) {
+            free(names[i]);
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (!skip_export_dir(names[i]) && !opened_content_dir(dir, names[i]))
+                rc = carve_unknown_tree(path, opt, sigfile, on_progress, progress_ctx, rep, err, errlen);
+        } else if (S_ISREG(st.st_mode)) {
+            rc = carve_unknown_file(path, opt, sigfile, on_progress, progress_ctx, rep, err, errlen);
+        }
+        free(names[i]);
+    }
+    for (; i < nnames; i++)
+        free(names[i]);
+    free(names);
+    return rc;
+}
+
+static int copy_vol_file(fm_volfs *fs, const char *rel, const char *dest)
+{
+    uint64_t fh = 0;
+    int fd;
+    unsigned char buf[65536];
+    off_t off = 0;
+
+    if (fm_volfs_open_file(fs, rel, &fh) != 0)
+        return -1;
+    fd = open(dest, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        fm_volfs_release(fs, fh);
+        return -1;
+    }
+    for (;;) {
+        int n = fm_volfs_pread(fs, fh, buf, sizeof buf, off);
+        ssize_t wrote = 0;
+        if (n < 0) {
+            close(fd);
+            fm_volfs_release(fs, fh);
+            unlink(dest);
+            return -1;
+        }
+        if (n == 0)
+            break;
+        while (wrote < n) {
+            ssize_t w = write(fd, buf + wrote, (size_t)(n - wrote));
+            if (w <= 0) {
+                close(fd);
+                fm_volfs_release(fs, fh);
+                unlink(dest);
+                return -1;
+            }
+            wrote += w;
+        }
+        off += n;
+    }
+    close(fd);
+    fm_volfs_release(fs, fh);
+    return 0;
+}
+
+static int carve_unknown_volume(const char *fstype, const char *spec, const char *rel, const char *out_root,
+                                const fm_mount_opts *opt, const char *sigfile, fm_carve_progress_fn on_progress,
+                                void *progress_ctx, fm_export_report *rep, char *err, size_t errlen)
+{
+    fm_volfs *fs = NULL;
+    struct name_list ns;
+    int i;
+    int rc = 0;
+    char local_err[FM_ERR_MAX];
+
+    local_err[0] = '\0';
+    if (fm_volfs_open(fstype, spec, &fs, local_err, sizeof local_err) != 0)
+        return 0;
+    memset(&ns, 0, sizeof ns);
+    if (fm_volfs_readdir(fs, rel && rel[0] ? rel : "", name_add, &ns) != 0) {
+        fm_volfs_close(fs);
+        return 0;
+    }
+    for (i = 0; rc == 0 && i < ns.n; i++) {
+        char child[FM_PATH_MAX];
+        char path[FM_PATH_MAX];
+        struct stat st;
+        if (child_rel(rel, ns.v[i], child, sizeof child) != 0)
+            continue;
+        path[0] = '/';
+        if (snprintf(path, sizeof path, "/%s", child) >= (int)sizeof path)
+            continue;
+        if (fm_volfs_getattr(fs, path, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            rc = carve_unknown_volume(fstype, spec, child, out_root, opt, sigfile, on_progress, progress_ctx, rep, err,
+                                      errlen);
+            continue;
+        }
+        if (!S_ISREG(st.st_mode) || st.st_size < 512)
+            continue;
+        {
+            char tmp[64];
+            const char *dot = strrchr(ns.v[i], '.');
+            int fd;
+            char carved_root[FM_PATH_MAX];
+            if (dot && strlen(dot) < 12)
+                snprintf(tmp, sizeof tmp, "/tmp/fm-unknown-XXXXXX%s", dot);
+            else
+                snprintf(tmp, sizeof tmp, "/tmp/fm-unknown-XXXXXX");
+            fd = mkstemps(tmp, dot && strlen(dot) < 12 ? (int)strlen(dot) : 0);
+            if (fd < 0)
+                continue;
+            close(fd);
+            if (copy_vol_file(fs, path, tmp) != 0) {
+                unlink(tmp);
+                continue;
+            }
+            if (!fm_unknown_container(tmp)) {
+                unlink(tmp);
+                continue;
+            }
+            if (snprintf(carved_root, sizeof carved_root, "%s/%s", out_root, child) >= (int)sizeof carved_root) {
+                unlink(tmp);
+                snprintf(err, errlen, "destination path is too long");
+                rc = -1;
+                break;
+            }
+            {
+                char *slash = strrchr(carved_root, '/');
+                if (slash && slash != carved_root) {
+                    *slash = '\0';
+                    fm_mkdir_p(carved_root, 0755);
+                    *slash = '/';
+                }
+            }
+            rc = carve_unknown_file(tmp, opt, sigfile, on_progress, progress_ctx, rep, err, errlen);
+            if (rc == 0) {
+                char from[FM_PATH_MAX];
+                char from_meta[FM_PATH_MAX];
+                char to[FM_PATH_MAX];
+                char to_meta[FM_PATH_MAX];
+                snprintf(from, sizeof from, "%s.carved", tmp);
+                snprintf(from_meta, sizeof from_meta, "%s.carved-meta", tmp);
+                snprintf(to, sizeof to, "%s.carved", carved_root);
+                snprintf(to_meta, sizeof to_meta, "%s.carved-meta", carved_root);
+                rename(from, to);
+                rename(from_meta, to_meta);
+            }
+            unlink(tmp);
+        }
+    }
+    name_free(&ns);
+    fm_volfs_close(fs);
+    return rc;
+}
+
+static int carve_unknown_volumes(const char *stage, const char *dest, const fm_mount_opts *opt, const char *sigfile,
+                                 fm_carve_progress_fn on_progress, void *progress_ctx, fm_export_report *rep, char *err,
+                                 size_t errlen)
+{
+    char path[FM_PATH_MAX];
+    FILE *fp;
+    char *line = NULL;
+    size_t cap = 0;
+    int rc = 0;
+
+    if (volumes_file(stage, path, sizeof path) != 0)
+        return 0;
+    fp = fopen(path, "r");
+    if (!fp)
+        return 0;
+    while (rc == 0 && getline(&line, &cap, fp) >= 0) {
+        char *name;
+        char *kind;
+        char *fstype;
+        char *spec;
+        char *tab;
+        char out_root[FM_PATH_MAX];
+        char content[FM_PATH_MAX];
+        char meta[FM_PATH_MAX];
+        name = line;
+        tab = strchr(name, '\t');
+        if (!tab)
+            continue;
+        *tab = '\0';
+        kind = tab + 1;
+        tab = strchr(kind, '\t');
+        if (!tab)
+            continue;
+        *tab = '\0';
+        fstype = tab + 1;
+        tab = strchr(fstype, '\t');
+        if (!tab)
+            continue;
+        *tab = '\0';
+        spec = tab + 1;
+        tab = strchr(spec, '\n');
+        if (tab)
+            *tab = '\0';
+        if (!name[0] || !spec[0] || strcmp(kind, "fs") != 0)
+            continue;
+        if (copying_wanted(opt)) {
+            if (export_pair(dest, name, content, sizeof content, meta, sizeof meta) != 0)
+                continue;
+            rc = carve_unknown_tree(content, opt, sigfile, on_progress, progress_ctx, rep, err, errlen);
+        } else {
+            if (export_pair(dest, name, content, sizeof content, meta, sizeof meta) != 0)
+                continue;
+            snprintf(out_root, sizeof out_root, "%s", content);
+            rc = carve_unknown_volume(fstype, spec, "", out_root, opt, sigfile, on_progress, progress_ctx, rep, err,
+                                      errlen);
+        }
+    }
+    free(line);
+    fclose(fp);
+    return rc;
+}
+
+static int carve_export_sources(const char **sources, int nsources, const char *stage, const char *dest,
+                                const fm_mount_opts *opt, const char *sigfile, fm_carve_progress_fn on_progress,
+                                void *progress_ctx, fm_export_report *rep, char *err, size_t errlen)
+{
+    int i;
+    if (!carving_wanted(opt))
+        return 0;
+    for (i = 0; i < nsources; i++) {
+        fm_image *img;
+        char md5[33];
+        char content[FM_PATH_MAX];
+        char meta[FM_PATH_MAX];
+        char one[FM_ERR_MAX];
+        md5[0] = '\0';
+        img = fm_image_open(sources[i], NULL, one, sizeof one);
+        if (img) {
+            if (fm_image_ewf_md5(img, md5) != 0)
+                fm_source_md5(sources[i], md5, NULL, 0);
+            fm_image_close(img);
+        }
+        if (md5[0]) {
+            if (snprintf(content, sizeof content, "%s/%s_content_carved", dest, md5) >= (int)sizeof content ||
+                snprintf(meta, sizeof meta, "%s/%s_meta_carved", dest, md5) >= (int)sizeof meta) {
+                snprintf(err, errlen, "destination path is too long");
+                return -1;
+            }
+        } else if (snprintf(content, sizeof content, "%s/content-carved", dest) >= (int)sizeof content ||
+                   snprintf(meta, sizeof meta, "%s/meta-carved", dest) >= (int)sizeof meta) {
+            snprintf(err, errlen, "destination path is too long");
+            return -1;
+        }
+        if (carve_into(sources[i], content, meta, opt, sigfile, on_progress, progress_ctx, rep, err, errlen) != 0)
+            return -1;
+    }
+    if (carve_published_volumes(stage, dest, opt, sigfile, on_progress, progress_ctx, rep, err, errlen) != 0)
+        return -1;
+    return carve_unknown_volumes(stage, dest, opt, sigfile, on_progress, progress_ctx, rep, err, errlen);
 }
 
 static pthread_mutex_t print_mu;
@@ -1627,7 +2103,7 @@ static void dig_tree(const char *dir, int depth)
             continue;
         }
         if (S_ISDIR(st.st_mode)) {
-            if (!opened_content_dir(dir, names[i]))
+            if (!opened_content_dir(dir, names[i]) && !strstr(names[i], ".carved"))
                 dig_tree(path, depth);
         } else if (S_ISREG(st.st_mode)) {
             consider_file(path, depth);
@@ -1705,10 +2181,7 @@ int fm_export(const char *source, const char *dest, const fm_mount_opts *opt, co
     fm_mount_opts local;
     fm_mount_opts fallback;
     fm_mount_report mrep;
-    fm_carve_report crep;
     char stage[] = "/tmp/fm-export-XXXXXX";
-    char content[FM_PATH_MAX];
-    char meta[FM_PATH_MAX];
     struct stat st;
     int created = 0;
     int top = 0;
@@ -1774,7 +2247,12 @@ int fm_export(const char *source, const char *dest, const fm_mount_opts *opt, co
                  mrep.items[i].fs, mrep.items[i].detail);
         note(opt, msg);
     }
-    rc = copy_volumes(stage, dest, opt, rep ? rep : &(fm_export_report){0}, err, errlen);
+    if (copying_wanted(opt))
+        rc = copy_volumes(stage, dest, opt, rep ? rep : &(fm_export_report){0}, err, errlen);
+    else
+        rc = 0;
+    if (rc == 0)
+        rc = carve_export_sources(&source, 1, stage, dest, opt, sigfile, on_progress, progress_ctx, rep, err, errlen);
     if (fm_umount(stage, 0, err, errlen) != 0 && rc == 0) {
         rmdir(stage);
         rc = -1;
@@ -1783,32 +2261,6 @@ int fm_export(const char *source, const char *dest, const fm_mount_opts *opt, co
     rmdir(stage);
     if (rc != 0)
         goto out;
-    if (snprintf(content, sizeof content, "%s/content-carved", dest) >= (int)sizeof content ||
-        snprintf(meta, sizeof meta, "%s/meta-carved", dest) >= (int)sizeof meta) {
-        snprintf(err, errlen, "destination path is too long");
-        rc = -1;
-        goto out;
-    }
-    memset(&crep, 0, sizeof crep);
-    err[0] = '\0';
-    {
-        char msg[FM_PATH_MAX + 64];
-        snprintf(msg, sizeof msg, "carving %s into %s", source, content);
-        note(opt, msg);
-    }
-    if (fm_carve(source, content, sigfile, NULL, on_progress, progress_ctx, &crep, opt, err, errlen) != 0) {
-        rc = -1;
-        goto out;
-    }
-    if (publish_carved(content, meta, opt->max_hash_set ? opt->max_hash : (1024ull * 1024ull * 1024ull), crep.version,
-                       err, errlen) != 0) {
-        rc = -1;
-        goto out;
-    }
-    if (rep) {
-        rep->carved_files = crep.files;
-        snprintf(rep->carve_version, sizeof rep->carve_version, "%s", crep.version);
-    }
     rc = 0;
 out:
     end_export(top, dest, grant, rep);
@@ -1829,7 +2281,7 @@ static void write_export_info(const char *dest, const char *source, const fm_mou
     if (!probe)
         return;
     err[0] = '\0';
-    if (fm_ewf_media_md5(source, md5, err, sizeof err) != 0) {
+    if (fm_source_md5(source, md5, err, sizeof err) != 0) {
         free(probe);
         return;
     }
@@ -1898,7 +2350,6 @@ int fm_export_images(const char **sources, int nsources, const char *dest, const
     int grant = 0;
     int i;
     int rc = -1;
-    int carve_fail = 0;
 
     if (rep)
         memset(rep, 0, sizeof *rep);
@@ -1958,9 +2409,15 @@ int fm_export_images(const char **sources, int nsources, const char *dest, const
                  mrep.items[i].fs, mrep.items[i].detail);
         note(opt, msg);
     }
-    rc = copy_volumes(stage, dest, opt, rep ? rep : &(fm_export_report){0}, err, errlen);
+    if (copying_wanted(opt))
+        rc = copy_volumes(stage, dest, opt, rep ? rep : &(fm_export_report){0}, err, errlen);
+    else
+        rc = 0;
     for (i = 0; i < nsources; i++)
         write_export_info(dest, sources[i], opt, &mrep);
+    if (rc == 0)
+        rc = carve_export_sources(sources, nsources, stage, dest, opt, sigfile, on_progress, progress_ctx, rep, err,
+                                  errlen);
     if (fm_umount(stage, 0, err, errlen) != 0 && rc == 0) {
         rmdir(stage);
         rc = -1;
@@ -1969,49 +2426,7 @@ int fm_export_images(const char **sources, int nsources, const char *dest, const
     rmdir(stage);
     if (rc != 0)
         goto out;
-    for (i = 0; i < nsources; i++) {
-        fm_image *img;
-        fm_carve_report crep;
-        char md5[33];
-        char content[FM_PATH_MAX];
-        char meta[FM_PATH_MAX];
-        char one[FM_ERR_MAX];
-        img = fm_image_open(sources[i], NULL, one, sizeof one);
-        if (!img || fm_image_ewf_md5(img, md5) != 0) {
-            if (img)
-                fm_image_close(img);
-            snprintf(one, sizeof one, "cannot read the MD5 of %s", sources[i]);
-            note(opt, one);
-            carve_fail = 1;
-            continue;
-        }
-        fm_image_close(img);
-        if (snprintf(content, sizeof content, "%s/%s_content_carved", dest, md5) >= (int)sizeof content ||
-            snprintf(meta, sizeof meta, "%s/%s_meta_carved", dest, md5) >= (int)sizeof meta) {
-            note(opt, "destination path is too long");
-            carve_fail = 1;
-            continue;
-        }
-        memset(&crep, 0, sizeof crep);
-        one[0] = '\0';
-        snprintf(one, sizeof one, "carving %s into %s", sources[i], content);
-        note(opt, one);
-        one[0] = '\0';
-        if (fm_carve(sources[i], content, sigfile, NULL, on_progress, progress_ctx, &crep, opt, one, sizeof one) != 0) {
-            note(opt, one[0] ? one : "cannot carve image");
-            carve_fail = 1;
-            continue;
-        }
-        if (publish_carved(content, meta, opt->max_hash_set ? opt->max_hash : (1024ull * 1024ull * 1024ull),
-                           crep.version, one, sizeof one) != 0)
-            note(opt, one[0] ? one : "cannot write carved metadata");
-        if (rep) {
-            rep->carved_files += crep.files;
-            if (!rep->carve_version[0])
-                snprintf(rep->carve_version, sizeof rep->carve_version, "%s", crep.version);
-        }
-    }
-    rc = carve_fail ? -1 : 0;
+    rc = 0;
 out:
     end_export(top, dest, grant, rep);
     return rc;

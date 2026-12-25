@@ -205,12 +205,20 @@ static int dir_find(const sq_fs *s, const uint8_t *ino, const char *name, uint32
 
 static int lookup(const sq_fs *s, const char *path, uint8_t *ino, size_t inolen, uint32_t *block, uint32_t *offset)
 {
-    uint8_t cur[48];
+    uint8_t *cur;
+    size_t curlen = inolen > 48 ? inolen : 48;
     uint32_t b = (uint32_t)(s->root >> 16);
     uint32_t o = (uint32_t)(s->root & 0xffffu);
     const char *p = path ? path : "";
-    if (load_inode(s, b, o, cur, sizeof cur) != 0)
+    if (curlen > 1024u * 1024u)
+        curlen = 1024u * 1024u;
+    cur = malloc(curlen);
+    if (!cur)
         return -1;
+    if (load_inode(s, b, o, cur, curlen) != 0) {
+        free(cur);
+        return -1;
+    }
     while (*p == '/')
         p++;
     while (*p) {
@@ -228,14 +236,17 @@ static int lookup(const sq_fs *s, const char *path, uint8_t *ino, size_t inolen,
             p++;
         if (!n)
             continue;
-        if (dir_find(s, cur, name, &cb, &co) != 0 || load_inode(s, cb, co, cur, sizeof cur) != 0)
+        if (dir_find(s, cur, name, &cb, &co) != 0 || load_inode(s, cb, co, cur, curlen) != 0) {
+            free(cur);
             return -1;
+        }
         b = cb;
         o = co;
     }
-    if (inolen > sizeof cur)
-        inolen = sizeof cur;
+    if (inolen > curlen)
+        inolen = curlen;
     memcpy(ino, cur, inolen);
+    free(cur);
     if (block)
         *block = b;
     if (offset)
@@ -375,13 +386,24 @@ static int sq_open_file(void *priv, const char *path, uint64_t *fh)
             free(slot);
             return -ENOMEM;
         }
-        if (32 + nblocks * 4 > sizeof ino) {
-            free(slot->blocks);
-            free(slot);
-            return -EIO;
+        {
+            size_t need = 32u + (size_t)nblocks * 4u;
+            uint8_t *full = malloc(need);
+            if (!full) {
+                free(slot->blocks);
+                free(slot);
+                return -ENOMEM;
+            }
+            if (lookup(s, path, full, need, NULL, NULL) != 0) {
+                free(full);
+                free(slot->blocks);
+                free(slot);
+                return -EIO;
+            }
+            for (i = 0; i < (int)nblocks; i++)
+                slot->blocks[i] = fm_le32(full + 32 + (uint32_t)i * 4);
+            free(full);
         }
-        for (i = 0; i < (int)nblocks; i++)
-            slot->blocks[i] = fm_le32(ino + 32 + (uint32_t)i * 4);
     }
     s->open[i] = slot;
     *fh = (uint64_t)i + 1;
@@ -464,8 +486,15 @@ static int sq_pread(void *priv, uint64_t fh, void *buf, size_t n, off_t off)
     if (done < n) {
         if (slot->fragment == 0xffffffffu)
             return -EIO;
-        if (frag_read(s, slot->fragment, slot->frag_off + (uint32_t)off + (uint32_t)done, dst + done, n - done) != 0)
-            return -EIO;
+        {
+            uint64_t file_pos = (uint64_t)off + done;
+            uint64_t tail = (uint64_t)slot->nblocks * s->block_size;
+            uint32_t frag_at = slot->frag_off;
+            if (file_pos > tail)
+                frag_at += (uint32_t)(file_pos - tail);
+            if (frag_read(s, slot->fragment, frag_at, dst + done, n - done) != 0)
+                return -EIO;
+        }
     }
     return (int)n;
 }

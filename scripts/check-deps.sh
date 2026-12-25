@@ -15,14 +15,21 @@ hint_for() {
     mdadm) printf '%s' "mdadm" ;;
     ldmtool) printf '%s' "Arch/Fedora: libldm, Debian: ldmtool" ;;
     dislocker) printf '%s' "dislocker" ;;
-    apfs-fuse) printf '%s' "https://github.com/sgan81/apfs-fuse" ;;
+    apfs-fuse) printf '%s' "not used" ;;
     bsdtar) printf '%s' "Arch: libarchive, Debian/Alpine: libarchive-tools, Fedora/openSUSE: bsdtar" ;;
-    7z) printf '%s' "Arch/Fedora/openSUSE/Alpine: 7zip, Debian 12: p7zip-full, Debian 13: 7zip" ;;
+    7z) printf '%s' "Arch/Fedora/openSUSE/Alpine: 7zip, Debian/Ubuntu: 7zip or p7zip-full" ;;
     unrar) printf '%s' "Arch: unrar, Debian: unrar (non-free)" ;;
     bzip2) printf '%s' "bzip2" ;;
     xz) printf '%s' "xz (Debian: xz-utils)" ;;
     zstd) printf '%s' "zstd" ;;
     lz4) printf '%s' "lz4" ;;
+    modprobe) printf '%s' "kmod" ;;
+    sudo) printf '%s' "sudo" ;;
+    pigz) printf '%s' "pigz" ;;
+    lbzip2) printf '%s' "lbzip2" ;;
+    pbzip2) printf '%s' "pbzip2" ;;
+    unzip) printf '%s' "unzip" ;;
+    tar) printf '%s' "tar" ;;
     *) printf '%s' "" ;;
     esac
 }
@@ -58,8 +65,7 @@ lib() {
 echo "Build libraries"
 lib libfuse3 fuse3 "Debian: libfuse3-dev, Arch: fuse3, Fedora/openSUSE: fuse3-devel"
 lib zlib zlib "Debian: zlib1g-dev, Arch: zlib, Fedora/openSUSE: zlib-devel"
-lib libext2fs ext2fs "Debian: libext2fs-dev, Arch: e2fsprogs, Fedora: e2fsprogs-devel, openSUSE: libext2fs-devel"
-lib libntfs-3g libntfs-3g "Debian: libntfs-3g-dev, Arch: ntfs-3g, Fedora: ntfs-3g-devel"
+lib libzstd libzstd "Debian: libzstd-dev, Arch: zstd, Fedora/openSUSE: libzstd-devel"
 
 echo "Mount tools"
 need losetup
@@ -68,6 +74,8 @@ need mount
 need umount
 need fusermount3
 need dmsetup
+need modprobe
+need sudo
 
 echo "External readers and volume tools"
 need qemu-nbd
@@ -77,7 +85,6 @@ need lvm
 need mdadm
 need ldmtool
 need dislocker
-need apfs-fuse
 need bsdtar
 need 7z
 need unrar
@@ -85,3 +92,8 @@ need bzip2
 need xz
 need zstd
 need lz4
+need pigz
+need lbzip2
+need pbzip2
+need unzip
+need tar

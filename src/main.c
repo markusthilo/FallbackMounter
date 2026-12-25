@@ -1,12 +1,16 @@
 #include "fm.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -14,7 +18,20 @@
 static int g_argc;
 static char **g_argv;
 
-static int require_ewf(const char *path);
+static int require_source(const char *path);
+
+static int parse_int_text(const char *text, int *out)
+{
+    char *end = NULL;
+    long n;
+    if (!text || !text[0] || !out)
+        return -1;
+    n = strtol(text, &end, 10);
+    if (!end || *end || n < INT_MIN || n > INT_MAX)
+        return -1;
+    *out = (int)n;
+    return 0;
+}
 
 static int need_root(void)
 {
@@ -26,56 +43,87 @@ static int need_root(void)
 static void usage(FILE *fp)
 {
     fprintf(fp,
-            "fallbackmounter %s\n"
-            "Mount one or more EWF/E01 images read-only and expose their partitions.\n"
+            " _____     _ _ _           _   _____             _\n"
+            "|   __|___| | | |_ ___ ___| |_|     |___ _ _ ___| |_ ___ ___\n"
+            "|   __| .'| | | . | .'|  _| '_| | | | . | | |   |  _| -_|  _|\n"
+            "|__|  |__,|_|_|___|__,|___|_,_|_|_|_|___|___|_|_|_| |___|_|\n"
+            "Version %s\n"
+            "Mount disk images and live disks read-only and expose their partitions.\n"
             "\n"
             "Usage:\n"
             "  fallbackmounter                         interactive session\n"
-            "  fallbackmounter mount [options] IMAGE... DIR\n"
-            "  fallbackmounter export [options] IMAGE... TARGETDIR\n"
+            "  fallbackmounter mount [options] [--passphrase TEXT] [--pass-list FILE] IMAGE [DIR]\n"
+            "  fallbackmounter mount -m|--multi [options] [--passphrase TEXT] [--pass-list FILE] IMAGE IMAGE... [DIR]\n"
+            "  fallbackmounter export [options] [--passphrase TEXT] [--pass-list FILE] IMAGE... TARGETDIR\n"
             "  fallbackmounter umount [--lazy] DIR\n"
             "  fallbackmounter probe [-j|--json] [--passphrase TEXT] [--pass-list FILE] IMAGE...\n"
-            "  fallbackmounter carve [--passphrase TEXT] [--pass-list FILE] DIRECTORY IMAGE...\n"
             "  fallbackmounter sessions\n"
             "  fallbackmounter doctor\n"
             "  fallbackmounter --self-test\n"
             "  fallbackmounter --help\n"
             "\n"
-            "mount options:\n"
-            "  --part N            mount this partition number (repeatable)\n"
+            "mount and export options:\n"
+            "  -m, --multi         mount several images as one session\n"
+            "  -p, --part PART,TYPE\n"
+            "                      mount this partition or offset as TYPE (repeatable)\n"
+            "                      p1 is partition 1; 2048 is a byte offset; 0x800 is hex;\n"
+            "                      b20 is block 20 (512 bytes). fat32 is vfat. auto detects\n"
+            "                      the type. On --multi, i1p1 is partition 1 of image 1\n"
             "  -t, --type TYPE     use this filesystem type instead of the detected one\n"
             "  -o, --offset OFF    mount the bytes at OFF (OFF, OFF:LENGTH, or OFF+LENGTH)\n"
             "                      a number is bytes; 0x is hex; b4 is block 4 (512 bytes);\n"
             "                      p2 is the start of detected partition 2\n"
-            "  --no-lvm            do not activate LVM logical volumes\n"
-            "  --no-raid           do not assemble Linux RAID with mdadm\n"
-            "  --no-ldm            do not assemble Windows dynamic disks with ldmtool\n"
-            "  --no-luks           do not open LUKS volumes\n"
-            "  --no-bitlocker      do not open BitLocker volumes\n"
             "  --key-file FILE     try this LUKS key file on each LUKS volume (repeatable)\n"
             "  --passphrase TEXT   try TEXT on each LUKS volume, BitLocker volume, and\n"
             "                      encrypted archive (repeatable)\n"
             "  --pass-list FILE    try each line of FILE on those volumes and archives\n"
-            "  --maxhashsize SIZE  export: hash files up to SIZE (default 1 GiB; 0, 1M, 1MiB, 1G, 1GiB)\n"
-            "  --depth N           export: open archives and virtual disks nested N levels deep\n"
-            "                      (default 16; 0 does not open them)\n"
-            "  --jobs N            export: use N threads (default: one per core, leaving one free)\n"
+            "  --scan-lost         scan the whole source for lost volumes (default)\n"
+            "  --scan-step BYTES   lost-volume scan step (default 512)\n"
+            "  --raid-level N      reconstruct RAID 0, 1, 4, 5, 6, or 10\n"
+            "  --raid-order LIST   member order, for example p1,p2,missing,p3\n"
+            "  --chunk BYTES       RAID chunk size in bytes, or with a K/M suffix\n"
+            "  --parity-layout NAME\n"
+            "                      left-asymmetric, right-asymmetric, left-symmetric,\n"
+            "                      or right-symmetric\n"
+            "  --missing-member N  RAID slot that is absent (0-based)\n"
+            "  --apfs-volume NAME  open this APFS volume\n"
+            "  --btrfs-subvol NAME open this btrfs subvolume\n"
+            "  --zfs-dataset NAME  open this ZFS dataset\n"
             "\n"
-            "Only EWF/E01 images are accepted (E01, S01, and Ex01). Several images\n"
-            "are one session: RAID, LVM, and dynamic disks are assembled across them.\n"
-            "DIR is the mount. Each image is one immutable file named MD5.raw,\n"
-            "plus one directory per volume: MD5_p1, MD5_p2, ...\n"
-            "The MD5 is the one stored in the EWF metadata.\n"
-            "NTFS volume shadow copies are rebuilt beside that filesystem\n"
-            "as MD5_p1s1, MD5_p1s2, ... with s1 the oldest copy.\n"
-            "Linux RAID members are assembled read-only as MD5_md0, MD5_md1, ...\n"
-            "Windows dynamic disks are assembled read-only as MD5_ldm0, MD5_ldm1, ...\n"
-            "A volume that spans images is named span_md0 or span_ldm0.\n"
-            "probe prints the structure the program assumes. -j writes it as JSON.\n"
-            "-t and -o mount that image with a chosen type and byte offset instead.\n"
-            "Each image publishes DIR/MD5_info.txt and DIR/MD5_info.json in that\n"
-            "mount, including the EWF header metadata. umount leaves DIR empty.\n",
+            "export options:\n"
+            "  --maxhashsize SIZE  hash files up to SIZE (default 1 GiB; 0, 1K, 1M, 1G)\n"
+            "  --depth N           open archives and virtual disks nested N levels deep\n"
+            "                      (default 16; 0 does not open them)\n"
+            "  --jobs N            use N threads (default: one per core, leaving one free)\n"
+            "  --no-carving        copy files and do not carve\n"
+            "  --carving-only      carve and do not copy filesystem trees\n"
+            "  --signatures FILE   use this PRONOM signature file\n"
+            "\n"
+            "Sources may be EWF, raw images, split images, virtual disks, archives,\n"
+            "and live block devices. A live disk is opened read-only and the kernel\n"
+            "read-only flag is set. The source is never opened for writing.\n",
             FM_VERSION);
+    fprintf(fp,
+            "-m/--multi mounts several images as one session. RAID, LVM, and dynamic\n"
+            "disks are found and rebuilt across every image in that session.\n"
+            "Without -p, every mountable partition is mounted.\n"
+            "Without DIR, each volume is its own mount under /run/media:\n"
+            "  /run/media/<image-name>p1, /run/media/<image-name>p2, ...\n"
+            "With DIR, each volume is mounted as DIR/<image-name>p1, DIR/<image-name>p2, ...\n"
+            "DIR is used when the last argument is an empty directory. Missing parent\n"
+            "directories are created if needed.\n"
+            "NTFS volume shadow copies are rebuilt as p1s1, p1s2, ...\n"
+            "Linux RAID is assembled read-only as md0, md1, ...\n"
+            "If mdadm cannot assemble the array, it is reconstructed read-only.\n"
+            "Lost volumes are published beside the partition table.\n"
+            "APFS volumes, btrfs subvolumes, and ZFS datasets are p1v1, p1v2, ...\n"
+            "Windows dynamic disks are assembled read-only as ldm0, ldm1, ...\n"
+            "LVM, RAID, LDM, LUKS, and BitLocker are opened whenever they are found.\n"
+            "probe prints the structure the program assumes. -j writes it as JSON.\n"
+            "-p/--part PART,TYPE mounts that partition or offset as TYPE.\n"
+            "TYPE auto detects the filesystem. On --multi, i1p1 is image 1 partition 1.\n"
+            "-t and -o mount that image with a chosen type and byte offset instead.\n"
+            "umount accepts DIR, one of the volume mounts, or the image path.\n");
     fprintf(fp,
             "export IMAGE... TARGETDIR copies every readable volume into\n"
             "TARGETDIR/MD5_content_p1, MD5_content_p2, ... and writes JSON metadata into\n"
@@ -83,8 +131,13 @@ static void usage(FILE *fp)
             "metadata. A volume that spans images is span_content_md0. Each file's JSON has its original path,\n"
             "type, filesystem fields, and MD5 and SHA1. Files larger than 1 GiB are\n"
             "copied without a hash unless --maxhashsize sets another limit.\n"
-            "Carved files go into TARGETDIR/MD5_content_carved, with JSON metadata in\n"
-            "TARGETDIR/MD5_meta_carved (offset, length, PRONOM name, MD5, and SHA1).\n"
+            "NTFS shadow copies are exported as MD5_content_p1s1, p1s2, and so on.\n"
+            "By default export also carves the image, each partition, and unknown\n"
+            "container files. Carved files go into TARGETDIR/MD5_content_carved and\n"
+            "TARGETDIR/MD5_content_p1_carved, with JSON metadata beside them.\n"
+            "--no-carving skips carving. --carving-only carves and skips the file copy.\n"
+            "The signature file is share/pronom-binary-signature.xml.\n"
+            "--signatures FILE selects another copy.\n"
             "TARGETDIR/MD5_info.txt and TARGETDIR/MD5_info.json describe each image\n"
             "and include its EWF metadata.\n"
             "An archive or virtual disk copied from a volume is also opened. Its\n"
@@ -99,10 +152,7 @@ static void usage(FILE *fp)
             "The destination is a normal directory. Nothing stays mounted.\n"
             "Mount, export, and unmount use sudo when this program is not root.\n"
             "A sudo password is requested only when sudo requires one.\n"
-            "carve DIRECTORY IMAGE... extracts files by PRONOM start and end signatures.\n"
-            "The signature file is share/pronom-binary-signature.xml.\n"
-            "--signatures FILE selects another copy. A terminal shows one progress\n"
-            "line on standard output, updated once a second.\n");
+            "A terminal shows one progress line on standard output, updated once a second.\n");
 }
 
 static pthread_mutex_t cli_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -254,7 +304,7 @@ static int cmd_probe(int argc, char **argv)
         }
     }
     for (i = 0; i < nsources; i++) {
-        if (require_ewf(sources[i]) != 0) {
+        if (require_source(sources[i]) != 0) {
             wipe_passwords(pass_store);
             return 2;
         }
@@ -386,6 +436,13 @@ static int take_pass_opt(int argc, char **argv, int *index, char *store, const c
         }
         return add_password(store, passes, npasses, argv[++*index]) == 0 ? 0 : -1;
     }
+    if (strncmp(arg, "--passphrase=", 13) == 0) {
+        if (!arg[13]) {
+            fprintf(stderr, "--passphrase needs a password\n");
+            return -1;
+        }
+        return add_password(store, passes, npasses, arg + 13) == 0 ? 0 : -1;
+    }
     if (strcmp(arg, "--pass-list") != 0 && strcmp(arg, "--passlist") != 0 && strncmp(arg, "--pass-list=", 12) != 0)
         return 1;
     value = strncmp(arg, "--pass-list=", 12) == 0 ? arg + 12 : NULL;
@@ -433,26 +490,16 @@ static int add_key_file(const char **keys, int *nkeys, const char *path)
 static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regions, int *nregions, int *parts,
                      int *nparts, char *pass_store, const char **passes, int *npasses, const char **key_files,
                      int *nkey_files, const char **pos, int *npos, int poscap, const char **signatures,
-                     char *saved_type, int hash_opt)
+                     char *saved_type, int hash_opt, int min_pos)
 {
     int i;
+    int saw_p = 0;
+    int saw_other = 0;
 
     saved_type[0] = '\0';
     *npos = 0;
     for (i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--lvm") == 0) {
-            opt->try_lvm = 1;
-        } else if (strcmp(argv[i], "--no-lvm") == 0) {
-            opt->try_lvm = 0;
-        } else if (strcmp(argv[i], "--no-raid") == 0) {
-            opt->try_raid = 0;
-        } else if (strcmp(argv[i], "--no-ldm") == 0) {
-            opt->try_ldm = 0;
-        } else if (strcmp(argv[i], "--no-luks") == 0) {
-            opt->try_luks = 0;
-        } else if (strcmp(argv[i], "--no-bitlocker") == 0) {
-            opt->try_bitlocker = 0;
-        } else if (strcmp(argv[i], "--key-file") == 0 || strncmp(argv[i], "--key-file=", 11) == 0) {
+        if (strcmp(argv[i], "--key-file") == 0 || strncmp(argv[i], "--key-file=", 11) == 0) {
             const char *value = strncmp(argv[i], "--key-file=", 11) == 0 ? argv[i] + 11 : NULL;
             if (!value) {
                 if (i + 1 >= argc) {
@@ -507,6 +554,10 @@ static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regio
             }
             opt->jobs = (int)n;
             opt->jobs_set = 1;
+        } else if (hash_opt && strcmp(argv[i], "--no-carving") == 0) {
+            opt->no_carving = 1;
+        } else if (hash_opt && strcmp(argv[i], "--carving-only") == 0) {
+            opt->carving_only = 1;
         } else if (hash_opt && (strcmp(argv[i], "--maxhashsize") == 0 || strncmp(argv[i], "--maxhashsize=", 14) == 0)) {
             const char *value = strncmp(argv[i], "--maxhashsize=", 14) == 0 ? argv[i] + 14 : NULL;
             uint64_t limit = 0;
@@ -533,12 +584,180 @@ static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regio
                 value = argv[++i];
             }
             *signatures = value;
-        } else if (strcmp(argv[i], "--part") == 0 && i + 1 < argc) {
-            if (*nparts < FM_PART_MAX)
-                parts[(*nparts)++] = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--scan-lost") == 0) {
+            opt->scan_lost = 1;
+        } else if (strcmp(argv[i], "--scan-step") == 0 || strncmp(argv[i], "--scan-step=", 12) == 0) {
+            const char *value = strncmp(argv[i], "--scan-step=", 12) == 0 ? argv[i] + 12 : NULL;
+            uint64_t step = 0;
+            if (!value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "--scan-step needs a byte count\n");
+                    return 2;
+                }
+                value = argv[++i];
+            }
+            if (fm_parse_hash_size(value, &step) != 0 || step < 512) {
+                fprintf(stderr, "cannot parse scan step %s\n", value);
+                return 2;
+            }
+            opt->scan_step = step;
+            opt->scan_lost = 1;
+        } else if (strcmp(argv[i], "--raid-level") == 0 || strncmp(argv[i], "--raid-level=", 13) == 0) {
+            const char *value = strncmp(argv[i], "--raid-level=", 13) == 0 ? argv[i] + 13 : NULL;
+            int level;
+            if (!value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "--raid-level needs a number\n");
+                    return 2;
+                }
+                value = argv[++i];
+            }
+            if (strncmp(value, "raid", 4) == 0)
+                value += 4;
+            if (parse_int_text(value, &level) != 0 ||
+                (level != 0 && level != 1 && level != 4 && level != 5 && level != 6 && level != 10)) {
+                fprintf(stderr, "RAID level %s is not supported\n", value);
+                return 2;
+            }
+            opt->raid_level = level;
+            opt->raid_level_set = 1;
+        } else if (strcmp(argv[i], "--raid-order") == 0 || strncmp(argv[i], "--raid-order=", 13) == 0) {
+            const char *value = strncmp(argv[i], "--raid-order=", 13) == 0 ? argv[i] + 13 : NULL;
+            if (!value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "--raid-order needs a member list\n");
+                    return 2;
+                }
+                value = argv[++i];
+            }
+            opt->raid_order = value;
+        } else if (strcmp(argv[i], "--chunk") == 0 || strncmp(argv[i], "--chunk=", 8) == 0) {
+            const char *value = strncmp(argv[i], "--chunk=", 8) == 0 ? argv[i] + 8 : NULL;
+            uint64_t chunk = 0;
+            if (!value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "--chunk needs a size\n");
+                    return 2;
+                }
+                value = argv[++i];
+            }
+            if (fm_parse_hash_size(value, &chunk) != 0 || chunk < 512 || chunk > 16ull * 1024 * 1024) {
+                fprintf(stderr, "cannot parse RAID chunk %s\n", value);
+                return 2;
+            }
+            opt->raid_chunk = (uint32_t)chunk;
+            opt->raid_chunk_set = 1;
+        } else if (strcmp(argv[i], "--parity-layout") == 0 || strncmp(argv[i], "--parity-layout=", 16) == 0) {
+            const char *value = strncmp(argv[i], "--parity-layout=", 16) == 0 ? argv[i] + 16 : NULL;
+            if (!value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "--parity-layout needs a name\n");
+                    return 2;
+                }
+                value = argv[++i];
+            }
+            if (strcmp(value, "left-asymmetric") == 0 || strcmp(value, "la") == 0)
+                opt->raid_layout = 0;
+            else if (strcmp(value, "right-asymmetric") == 0 || strcmp(value, "ra") == 0)
+                opt->raid_layout = 1;
+            else if (strcmp(value, "left-symmetric") == 0 || strcmp(value, "ls") == 0)
+                opt->raid_layout = 2;
+            else if (strcmp(value, "right-symmetric") == 0 || strcmp(value, "rs") == 0)
+                opt->raid_layout = 3;
+            else {
+                fprintf(stderr, "parity layout %s is not supported\n", value);
+                return 2;
+            }
+            opt->raid_layout_set = 1;
+        } else if (strcmp(argv[i], "--missing-member") == 0 || strncmp(argv[i], "--missing-member=", 17) == 0) {
+            const char *value = strncmp(argv[i], "--missing-member=", 17) == 0 ? argv[i] + 17 : NULL;
+            if (!value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "--missing-member needs a slot number\n");
+                    return 2;
+                }
+                value = argv[++i];
+            }
+            if (parse_int_text(value, &opt->raid_missing) != 0 || opt->raid_missing < 0 ||
+                opt->raid_missing >= 32) {
+                fprintf(stderr, "missing member %s is not a usable slot\n", value);
+                return 2;
+            }
+            opt->raid_missing_set = 1;
+        } else if (strcmp(argv[i], "--apfs-volume") == 0 || strncmp(argv[i], "--apfs-volume=", 14) == 0) {
+            const char *value = strncmp(argv[i], "--apfs-volume=", 14) == 0 ? argv[i] + 14 : NULL;
+            if (!value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "--apfs-volume needs a name or index\n");
+                    return 2;
+                }
+                value = argv[++i];
+            }
+            opt->apfs_volume = value;
+        } else if (strcmp(argv[i], "--btrfs-subvol") == 0 || strncmp(argv[i], "--btrfs-subvol=", 15) == 0) {
+            const char *value = strncmp(argv[i], "--btrfs-subvol=", 15) == 0 ? argv[i] + 15 : NULL;
+            if (!value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "--btrfs-subvol needs a name or id\n");
+                    return 2;
+                }
+                value = argv[++i];
+            }
+            opt->btrfs_subvol = value;
+        } else if (strcmp(argv[i], "--zfs-dataset") == 0 || strncmp(argv[i], "--zfs-dataset=", 14) == 0) {
+            const char *value = strncmp(argv[i], "--zfs-dataset=", 14) == 0 ? argv[i] + 14 : NULL;
+            if (!value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "--zfs-dataset needs a dataset name\n");
+                    return 2;
+                }
+                value = argv[++i];
+            }
+            opt->zfs_dataset = value;
+        } else if (strcmp(argv[i], "-p") == 0 || strncmp(argv[i], "-p=", 3) == 0 ||
+                   strcmp(argv[i], "--part") == 0 || strncmp(argv[i], "--part=", 7) == 0) {
+            const char *value = NULL;
+            uint64_t off = 0;
+            int partno = 0;
+            int imageno = 0;
+            if (strncmp(argv[i], "-p=", 3) == 0)
+                value = argv[i] + 3;
+            else if (strncmp(argv[i], "--part=", 7) == 0)
+                value = argv[i] + 7;
+            if (saw_other) {
+                fprintf(stderr, "use -p/--part on its own, without -t or -o\n");
+                return 2;
+            }
+            if (!value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "%s needs PART,TYPE\n", argv[i]);
+                    return 2;
+                }
+                value = argv[++i];
+            }
+            memset(&regions[*nregions], 0, sizeof regions[0]);
+            if (*nregions >= FM_PART_MAX ||
+                fm_parse_part(value, &off, &partno, &imageno, regions[*nregions].type,
+                              sizeof regions[0].type) != 0) {
+                fprintf(stderr, "cannot parse -p/--part %s\n", value);
+                return 2;
+            }
+            if (strcasecmp(regions[*nregions].type, "auto") == 0)
+                regions[*nregions].type[0] = '\0';
+            regions[*nregions].offset = off;
+            regions[*nregions].length = 0;
+            regions[*nregions].partno = partno;
+            regions[*nregions].imageno = imageno;
+            (*nregions)++;
+            saw_p = 1;
         } else if (strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--type") == 0 ||
                    strncmp(argv[i], "--type=", 7) == 0) {
             const char *value = strncmp(argv[i], "--type=", 7) == 0 ? argv[i] + 7 : NULL;
+            if (saw_p) {
+                fprintf(stderr, "use -p/--part on its own, without -t or -o\n");
+                return 2;
+            }
+            saw_other = 1;
             if (!value) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "%s needs a filesystem type\n", argv[i]);
@@ -567,10 +786,15 @@ static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regio
                 }
                 value = argv[++i];
             }
+            if (saw_p) {
+                fprintf(stderr, "use -p/--part on its own, without -t or -o\n");
+                return 2;
+            }
             if (*nregions >= FM_PART_MAX || fm_parse_region(value, &off, &len, &partno) != 0) {
                 fprintf(stderr, "cannot parse offset %s\n", value);
                 return 2;
             }
+            saw_other = 1;
             memset(&regions[*nregions], 0, sizeof regions[0]);
             regions[*nregions].offset = off;
             regions[*nregions].length = len;
@@ -586,7 +810,7 @@ static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regio
             return 2;
         }
     }
-    if (*npos < 2) {
+    if (*npos < min_pos) {
         usage(stderr);
         return 2;
     }
@@ -608,15 +832,56 @@ static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regio
     return 0;
 }
 
-static int require_ewf(const char *path)
+static int require_source(const char *path)
 {
     char format[16];
     char err[FM_ERR_MAX];
-    if (fm_detect_format(path, format, sizeof format, NULL, err, sizeof err) != 0 || strcmp(format, "ewf") != 0) {
-        fprintf(stderr, "%s is not an EWF/E01 image\n", path);
+    struct stat st;
+    if (!path || stat(path, &st) != 0 || (!S_ISREG(st.st_mode) && !S_ISBLK(st.st_mode))) {
+        fprintf(stderr, "%s is not a readable disk image or block device\n", path ? path : "");
+        return -1;
+    }
+    if (fm_detect_format(path, format, sizeof format, NULL, err, sizeof err) != 0) {
+        fprintf(stderr, "%s cannot be identified: %s\n", path, err[0] ? err : "unknown format");
+        return -1;
+    }
+    if (S_ISBLK(st.st_mode) && fm_is_root() && fm_block_force_ro(path, err, sizeof err) != 0) {
+        fprintf(stderr, "%s\n", err[0] ? err : "block device could not be set read-only");
         return -1;
     }
     return 0;
+}
+
+static int path_is_source(const char *path)
+{
+    char format[16];
+    char err[FM_ERR_MAX];
+    struct stat st;
+    if (!path || stat(path, &st) != 0 || (!S_ISREG(st.st_mode) && !S_ISBLK(st.st_mode)))
+        return 0;
+    return fm_detect_format(path, format, sizeof format, NULL, err, sizeof err) == 0;
+}
+
+static int path_is_dir(const char *path)
+{
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int dir_is_empty(const char *path)
+{
+    DIR *d = opendir(path);
+    struct dirent *de;
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        closedir(d);
+        return 0;
+    }
+    closedir(d);
+    return 1;
 }
 
 static int cmd_mount(int argc, char **argv)
@@ -636,14 +901,30 @@ static int cmd_mount(int argc, char **argv)
     int npos = 0;
     char saved_type[32];
     char err[FM_ERR_MAX];
+    char **args = NULL;
+    int nargs = 0;
+    int multi = 0;
     int status;
     int i;
 
     if (need_root() != 0)
         return 1;
+    args = calloc((size_t)argc, sizeof *args);
+    if (!args) {
+        fprintf(stderr, "out of memory\n");
+        return 2;
+    }
+    for (i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--multi") == 0) {
+            multi = 1;
+            continue;
+        }
+        args[nargs++] = argv[i];
+    }
     pass_store = calloc((size_t)FM_PASS_MAX, FM_PASS_LEN);
     if (!pass_store) {
         fprintf(stderr, "out of memory\n");
+        free(args);
         return 2;
     }
     memset(&opt, 0, sizeof opt);
@@ -652,46 +933,83 @@ static int cmd_mount(int argc, char **argv)
     opt.try_bitlocker = 1;
     opt.try_raid = 1;
     opt.try_ldm = 1;
-    status = parse_job(argc, argv, &opt, regions, &nregions, parts, &nparts, pass_store, passes, &npasses, key_files,
-                       &nkey_files, pos, &npos, 9, NULL, saved_type, 0);
+    status = parse_job(nargs, args, &opt, regions, &nregions, parts, &nparts, pass_store, passes, &npasses, key_files,
+                       &nkey_files, pos, &npos, 9, NULL, saved_type, 0, 1);
+    free(args);
     if (status != 0) {
         wipe_passwords(pass_store);
         return status;
     }
-    for (i = 0; i < npos - 1; i++) {
-        if (require_ewf(pos[i]) != 0) {
+    {
+        int nimg = npos;
+        const char *dir = NULL;
+        if (npos >= 1 && !path_is_source(pos[npos - 1])) {
+            dir = pos[npos - 1];
+            nimg = npos - 1;
+            if (path_is_dir(dir) && !dir_is_empty(dir)) {
+                fprintf(stderr, "%s is not empty\n", dir);
+                wipe_passwords(pass_store);
+                return 2;
+            }
+            if (!path_is_dir(dir) && access(dir, F_OK) == 0) {
+                fprintf(stderr, "%s is not an empty directory\n", dir);
+                wipe_passwords(pass_store);
+                return 2;
+            }
+        }
+        if (nimg < 1) {
+            wipe_passwords(pass_store);
+            usage(stderr);
+            return 2;
+        }
+        if (multi && nimg < 2) {
+            fprintf(stderr, "-m/--multi needs at least two images\n");
             wipe_passwords(pass_store);
             return 2;
         }
-    }
-    err[0] = '\0';
-    {
-        const char *dir = pos[npos - 1];
+        if (!multi && nimg > 1) {
+            fprintf(stderr, "use -m/--multi to mount several images\n");
+            wipe_passwords(pass_store);
+            return 2;
+        }
+        for (i = 0; i < nimg; i++) {
+            if (require_source(pos[i]) != 0) {
+                wipe_passwords(pass_store);
+                return 2;
+            }
+        }
+        for (i = 0; i < nregions; i++) {
+            if (regions[i].imageno > nimg) {
+                fprintf(stderr, "image %d was not given\n", regions[i].imageno);
+                wipe_passwords(pass_store);
+                return 2;
+            }
+            if (nimg > 1 && regions[i].imageno == 0) {
+                fprintf(stderr, "on -m/--multi use i1p1,TYPE for image 1 partition 1\n");
+                wipe_passwords(pass_store);
+                return 2;
+            }
+        }
+        err[0] = '\0';
         printf("mounting");
-        for (i = 0; i < npos - 1; i++)
+        for (i = 0; i < nimg; i++)
             printf(" %s", pos[i]);
-        printf(" on %s\n", dir);
-        if (fm_mount_images(pos, npos - 1, dir, &opt, &rep, err, sizeof err) != 0) {
+        if (dir)
+            printf(" on %s\n", dir);
+        else
+            printf(" under /run/media\n");
+        if (fm_mount_images(pos, nimg, dir, &opt, &rep, err, sizeof err) != 0) {
             fprintf(stderr, "mount: %s\n", err[0] ? err : "failed");
             wipe_passwords(pass_store);
             return 1;
         }
         printf("format: %s\n", rep.format);
-        for (i = 0; i < npos - 1; i++) {
-            char md5[33];
-            char md5err[128];
-            if (fm_ewf_media_md5(pos[i], md5, md5err, sizeof md5err) != 0)
-                continue;
-            printf("raw:    %s/%s.raw\n", dir, md5);
-            printf("info:   %s/%s_info.txt\n", dir, md5);
-            printf("info:   %s/%s_info.json\n", dir, md5);
+        for (i = 0; i < rep.nitems; i++) {
+            printf("%s  %-12s  %s  %s\n", rep.items[i].mounted ? "mounted" : "skipped ",
+                   rep.items[i].name[0] ? rep.items[i].name : "-", rep.items[i].fs, rep.items[i].detail);
         }
+        printf("leave this in place until: fallbackmounter umount %s\n", dir ? dir : pos[0]);
     }
-    for (i = 0; i < rep.nitems; i++) {
-        printf("%s  %-12s  %s  %s\n", rep.items[i].mounted ? "mounted" : "skipped ",
-               rep.items[i].name[0] ? rep.items[i].name : "-", rep.items[i].fs, rep.items[i].detail);
-    }
-    printf("leave this in place until: fallbackmounter umount %s\n", pos[npos - 1]);
     wipe_passwords(pass_store);
     return 0;
 }
@@ -798,16 +1116,28 @@ static int cmd_export(int argc, char **argv)
     opt.try_raid = 1;
     opt.try_ldm = 1;
     status = parse_job(argc, argv, &opt, regions, &nregions, parts, &nparts, pass_store, passes, &npasses, key_files,
-                       &nkey_files, pos, &npos, 9, &sig, saved_type, 1);
+                       &nkey_files, pos, &npos, 9, &sig, saved_type, 1, 2);
     if (status != 0) {
         wipe_passwords(pass_store);
         return status;
     }
     for (i = 0; i < npos - 1; i++) {
-        if (require_ewf(pos[i]) != 0) {
+        if (require_source(pos[i]) != 0) {
             wipe_passwords(pass_store);
             return 2;
         }
+    }
+    for (i = 0; i < nregions; i++) {
+        if (regions[i].imageno > npos - 1) {
+            fprintf(stderr, "image %d was not given\n", regions[i].imageno);
+            wipe_passwords(pass_store);
+            return 2;
+        }
+    }
+    if (opt.no_carving && opt.carving_only) {
+        fprintf(stderr, "use either --no-carving or --carving-only\n");
+        wipe_passwords(pass_store);
+        return 2;
     }
     memset(&rep, 0, sizeof rep);
     cli_reset_view();
@@ -822,144 +1152,20 @@ static int cmd_export(int argc, char **argv)
     if (status != 0)
         fprintf(stderr, "export: %s\n", err[0] ? err : "failed");
     if (status == 0 || rep.volumes || rep.files || rep.directories || rep.carved_files) {
-        printf("copied %d file%s, %d director%s, %d link%s\n", rep.files, rep.files == 1 ? "" : "s", rep.directories,
-               rep.directories == 1 ? "y" : "ies", rep.links, rep.links == 1 ? "" : "s");
-        if (rep.skipped)
-            printf("skipped %d entr%s\n", rep.skipped, rep.skipped == 1 ? "y" : "ies");
-        printf("carved %d file%s into %s\n", rep.carved_files, rep.carved_files == 1 ? "" : "s", pos[npos - 1]);
+        if (!opt.carving_only) {
+            printf("copied %d file%s, %d director%s, %d link%s\n", rep.files, rep.files == 1 ? "" : "s",
+                   rep.directories, rep.directories == 1 ? "y" : "ies", rep.links, rep.links == 1 ? "" : "s");
+            if (rep.skipped)
+                printf("skipped %d entr%s\n", rep.skipped, rep.skipped == 1 ? "y" : "ies");
+        }
+        if (!opt.no_carving)
+            printf("carved %d file%s into %s\n", rep.carved_files, rep.carved_files == 1 ? "" : "s", pos[npos - 1]);
         if (rep.containers)
             printf("opened %d archive or disk image%s\n", rep.containers, rep.containers == 1 ? "" : "s");
         fflush(stdout);
     }
     wipe_passwords(pass_store);
     return status != 0 ? 1 : 0;
-}
-
-static int cmd_carve(int argc, char **argv)
-{
-    const char *dest = NULL;
-    const char *images[8];
-    int nimages = 0;
-    const char *sig = NULL;
-    fm_carve_report rep;
-    fm_mount_opts opt;
-    char *pass_store = NULL;
-    const char *passes[FM_PASS_MAX];
-    int npasses = 0;
-    char err[FM_ERR_MAX];
-    int i;
-    int rc;
-
-    pass_store = calloc((size_t)FM_PASS_MAX, FM_PASS_LEN);
-    if (!pass_store) {
-        fprintf(stderr, "out of memory\n");
-        return 2;
-    }
-    memset(&opt, 0, sizeof opt);
-    opt.ask_secret = cli_secret;
-    for (i = 0; i < argc; i++) {
-        int taken = take_pass_opt(argc, argv, &i, pass_store, passes, &npasses);
-        if (taken < 0) {
-            wipe_passwords(pass_store);
-            return 2;
-        }
-        if (taken == 0)
-            continue;
-        if (strcmp(argv[i], "--signatures") == 0 || strncmp(argv[i], "--signatures=", 13) == 0) {
-            const char *value = strncmp(argv[i], "--signatures=", 13) == 0 ? argv[i] + 13 : NULL;
-            if (!value) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "--signatures needs a file\n");
-                    wipe_passwords(pass_store);
-                    return 2;
-                }
-                value = argv[++i];
-            }
-            sig = value;
-        } else if (argv[i][0] == '-') {
-            fprintf(stderr, "unknown option %s\n", argv[i]);
-            wipe_passwords(pass_store);
-            return 2;
-        } else if (!dest) {
-            dest = argv[i];
-        } else if (nimages < 8) {
-            images[nimages++] = argv[i];
-        } else {
-            fprintf(stderr, "at most 8 images can be given\n");
-            wipe_passwords(pass_store);
-            return 2;
-        }
-    }
-    if (!dest || nimages == 0) {
-        wipe_passwords(pass_store);
-        usage(stderr);
-        return 2;
-    }
-    for (i = 0; i < nimages; i++) {
-        if (access(images[i], R_OK) != 0 && need_root() != 0) {
-            wipe_passwords(pass_store);
-            return 1;
-        }
-    }
-    for (i = 0; i < nimages; i++) {
-        if (require_ewf(images[i]) != 0) {
-            wipe_passwords(pass_store);
-            return 2;
-        }
-    }
-    opt.passphrases = npasses ? passes : NULL;
-    opt.npassphrases = npasses;
-    opt.on_info = cli_info;
-    {
-        int files = 0;
-        int patterns = 0;
-        char version[16];
-        int truncated = 0;
-        version[0] = '\0';
-        for (i = 0; i < nimages; i++) {
-            char sub[FM_PATH_MAX];
-            const char *out = dest;
-            char md5[33];
-            if (nimages > 1) {
-                if (fm_ewf_media_md5(images[i], md5, err, sizeof err) != 0) {
-                    fprintf(stderr, "carve: %s\n", err[0] ? err : "has no MD5 in its EWF metadata");
-                    wipe_passwords(pass_store);
-                    return 1;
-                }
-                if (snprintf(sub, sizeof sub, "%s/%s", dest, md5) >= (int)sizeof sub) {
-                    fprintf(stderr, "carve: destination path is too long\n");
-                    wipe_passwords(pass_store);
-                    return 1;
-                }
-                out = sub;
-            }
-            err[0] = '\0';
-            cli_reset_view();
-            printf("carving %s into %s\n", images[i], out);
-            fflush(stdout);
-            rc = fm_carve(images[i], out, sig, NULL, cli_on_progress, NULL, &rep, &opt, err, sizeof err);
-            cli_finish_progress();
-            if (rc != 0) {
-                fprintf(stderr, "carve: %s\n", err[0] ? err : "failed");
-                wipe_passwords(pass_store);
-                return 1;
-            }
-            files += rep.files;
-            patterns = rep.patterns;
-            if (rep.version[0])
-                snprintf(version, sizeof version, "%s", rep.version);
-            truncated += rep.truncated;
-            printf("carved %d file%s into %s\n", rep.files, rep.files == 1 ? "" : "s", out);
-            printf("manifest: %s/manifest.tsv\n", out);
-        }
-        printf("signatures: PRONOM %s, %d patterns\n", version[0] ? version : "?", patterns);
-        if (nimages > 1)
-            printf("carved %d file%s from %d images\n", files, files == 1 ? "" : "s", nimages);
-        if (truncated)
-            fprintf(stderr, "carve stopped after %d matches\n", 200000);
-    }
-    wipe_passwords(pass_store);
-    return 0;
 }
 
 static int cmd_umount(int argc, char **argv)
@@ -1025,8 +1231,6 @@ int main(int argc, char **argv)
         return cmd_probe(argc - 2, argv + 2);
     if (strcmp(argv[1], "sessions") == 0)
         return cmd_sessions();
-    if (strcmp(argv[1], "carve") == 0)
-        return cmd_carve(argc - 2, argv + 2);
     if (strcmp(argv[1], "export") == 0)
         return cmd_export(argc - 2, argv + 2);
     if (strcmp(argv[1], "mount") == 0)

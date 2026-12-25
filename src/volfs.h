@@ -12,6 +12,7 @@ typedef struct fm_volfs fm_volfs;
 /* path is relative to the volume root. An empty path is the root. */
 int fm_volfs_supports(const char *fstype);
 int fm_volfs_open(const char *fstype, const char *dev, fm_volfs **out, char *err, size_t errlen);
+int fm_volfs_list_views(const char *fstype, const char *dev, char names[][80], int max);
 void fm_volfs_close(fm_volfs *fs);
 int fm_volfs_getattr(fm_volfs *fs, const char *path, struct stat *st);
 int fm_volfs_readdir(fm_volfs *fs, const char *path, int (*cb)(void *ctx, const char *name), void *ctx);

@@ -17,11 +17,11 @@ Build a Debian package for FallbackMounter.
   $0 --skip-build   reuse the existing ./fallbackmounter binary
 
 The package depends on the libraries the binary links (libfuse 3, zlib,
-libext2fs, libntfs-3g) and on the external programs it runs: dmsetup,
-qemu-nbd, affuse, cryptsetup, dislocker, lvm, mdadm, ldmtool, bsdtar,
-bzip2, xz, zstd, and lz4. 7zip is recommended. apfs-fuse is not a Debian
-package. Build it from https://github.com/sgan81/apfs-fuse and put the
-binary on PATH.
+and libzstd when that library was present at compile time) and on the
+external programs it runs: dmsetup, mount, losetup, blkid,
+modprobe, sudo, qemu-nbd, affuse, cryptsetup, dislocker, lvm, mdadm,
+ldmtool, bsdtar, bzip2, xz, zstd, and lz4. 7zip is recommended.
+Filesystem contents are read by the program.
 
 Environment:
   OUTDIR   default: $ROOT/dist
@@ -116,22 +116,25 @@ Architecture: $ARCH
 Maintainer: Markus Thilo <markus.thilo@proton.me>
 Homepage: https://github.com/markusthilo/FallbackMounter
 Installed-Size: $SIZE
-Depends: fuse3, zlib1g, e2fsprogs, ntfs-3g, dmsetup, util-linux, qemu-utils, cryptsetup, lvm2, mdadm, ldmtool, dislocker, afflib-tools, libarchive-tools, bzip2, xz-utils, zstd, lz4
+Depends: fuse3, libfuse3-4, zlib1g, libzstd1, dmsetup, util-linux, kmod, sudo, qemu-utils, cryptsetup, lvm2, mdadm, ldmtool, dislocker, afflib-tools, libarchive-tools, bzip2, xz-utils, zstd, lz4
 Recommends: 7zip | p7zip-full
-Suggests: unrar
+Suggests: unrar, pigz, lbzip2, pbzip2, unzip
 Description: Read-only mounter for raw disks, block devices, and forensic images
- FallbackMounter publishes one FUSE mount. The raw image, the partition
- directories, and the info files are entries in that mount.
- ext2, ext3, and ext4 are read with libext2fs. NTFS is read with libntfs-3g.
- FAT, exFAT, ISO 9660, XFS, F2FS, JFS, SquashFS, Minix, btrfs, and ZFS are
- read by the program. APFS is read with apfs-fuse when that program is on
- PATH. Debian does not ship apfs-fuse; build it from
- https://github.com/sgan81/apfs-fuse .
+ FallbackMounter mounts each volume on its own path. The raw image and
+ the info files sit beside those mounts.
+ ext2, ext3, ext4, NTFS, APFS, FAT, exFAT, ISO 9660, XFS, F2FS, JFS,
+ SquashFS, Minix, btrfs, and ZFS are read by the program. Kernel
+ filesystem drivers are not used.
  qemu-utils provides qemu-nbd. afflib-tools provides affuse.
  libarchive-tools provides bsdtar for zip, tar, rar and 7z archives.
+ libfuse3-4 and libzstd1 are the shared libraries the binary links.
  bzip2, xz-utils, zstd, and lz4 decompress those single-file images.
- 7zip, recommended, provides 7z. On Debian 12 the same recommendation is
- satisfied by p7zip-full. unrar is suggested and is not in Debian main.
+ kmod provides modprobe for the nbd kernel module. sudo is used when
+ mount, export, or umount is started by a user who is not root.
+ 7zip, recommended, provides 7z. On Debian 12 and Ubuntu 22.04 the same
+ recommendation is satisfied by p7zip-full. unrar is suggested and is
+ not in Debian main. pigz, lbzip2, and pbzip2 speed gzip and bzip2
+ decompression when they are installed. unzip is a zip fallback.
  cryptsetup opens LUKS, dislocker opens BitLocker, lvm2 activates logical
  volumes, mdadm assembles Linux RAID, and ldmtool assembles dynamic disks.
 EOF

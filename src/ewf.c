@@ -1464,7 +1464,7 @@ int fm_ewf_pread(fm_ewf *ewf, void *buf, size_t n, uint64_t off)
         return 0;
     if (off >= ewf->media_size)
         return 0;
-    if (off + n > ewf->media_size)
+    if (n > ewf->media_size - off)
         n = (size_t)(ewf->media_size - off);
     pthread_mutex_lock(&ewf->lock);
     while (got < n) {

@@ -131,12 +131,17 @@ static int read_dir(iso_fs *iso, uint32_t extent, uint32_t size, struct iso_list
         uint8_t nlen;
         iso_ent ent;
         if (len == 0) {
-            pos = (pos + iso->block) & ~(iso->block - 1);
+            uint32_t next = (pos + iso->block) & ~(iso->block - 1);
+            if (next <= pos)
+                break;
+            pos = next;
             continue;
         }
         if (pos + len > size)
             break;
         nlen = buf[pos + 32];
+        if ((uint32_t)33 + nlen > len || pos + 33 + nlen > size)
+            break;
         memset(&ent, 0, sizeof ent);
         ent.extent = both32(buf + pos + 2);
         ent.size = both32(buf + pos + 10);

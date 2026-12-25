@@ -573,17 +573,20 @@ static int read_store(fm_vss *v, int store, int active, uint8_t *buf, size_t len
                         in_list = 0;
                 } else {
                     uint32_t map = s->desc[overlay].bitmap;
-                    uint64_t cursor = s->desc[overlay].original;
-                    int left = 32;
-                    while (cursor < off && left > 0) {
-                        map >>= 1;
-                        cursor += 512;
-                        left--;
-                    }
+                    uint32_t sector = (uint32_t)(rel / 512u);
+                    uint32_t sector_off = (uint32_t)(rel % 512u);
+                    int left = 32 - (int)sector;
+                    if (sector < 32)
+                        map >>= sector;
+                    else
+                        left = 0;
                     chunk = 0;
-                    if (map & 1u) {
+                    if (left > 0 && (map & 1u)) {
                         data_off = s->desc[overlay].at;
                         use = overlay;
+                        chunk = 512u - sector_off;
+                        map >>= 1;
+                        left--;
                         while ((map & 1u) && left > 0) {
                             map >>= 1;
                             chunk += 512;
@@ -592,7 +595,12 @@ static int read_store(fm_vss *v, int store, int active, uint8_t *buf, size_t len
                     } else {
                         if (use == overlay)
                             in_list = 0;
-                        while ((map & 1u) == 0 && left > 0) {
+                        chunk = 512u - sector_off;
+                        if (left > 0) {
+                            map >>= 1;
+                            left--;
+                        }
+                        while (left > 0 && (map & 1u) == 0) {
                             map >>= 1;
                             chunk += 512;
                             left--;

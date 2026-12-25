@@ -64,6 +64,8 @@ static int read_inode(const mx_fs *m, uint32_t ino, uint8_t *buf)
 
 static uint32_t zone_shift(const mx_fs *m)
 {
+    if (m->log_zone >= 16)
+        return 0;
     return m->bsize << m->log_zone;
 }
 
@@ -73,7 +75,11 @@ static int map_block(const mx_fs *m, const uint8_t *ino, uint32_t file_block, ui
     uint32_t per = zone_shift(m) / 4;
     uint32_t z;
     uint8_t ind[4096];
+    uint32_t zshift = zone_shift(m);
     *phys = 0;
+    if (!zshift)
+        return -1;
+    per = zshift / 4;
     if (m->log_zone)
         zone >>= m->log_zone;
     if (zone < 7) {
@@ -83,8 +89,8 @@ static int map_block(const mx_fs *m, const uint8_t *ino, uint32_t file_block, ui
     zone -= 7;
     if (zone < per) {
         z = fm_le32(ino + 24 + 7 * 4);
-        if (!z || pread_full(m->fd, ind, zone_shift(m) > sizeof ind ? sizeof ind : zone_shift(m),
-                             (off_t)z * m->bsize) != 0)
+        if (!z || (zone + 1) * 4 > sizeof ind ||
+            pread_full(m->fd, ind, zshift > sizeof ind ? sizeof ind : zshift, (off_t)z * m->bsize) != 0)
             return -1;
         *phys = fm_le32(ind + zone * 4);
         return *phys ? 0 : -1;
@@ -389,7 +395,7 @@ static void *mx_open(const char *dev, char *err, size_t errlen)
         m->namelen = magic16 == 0x2478 ? 30 : 14;
         m->dirent = m->namelen + 2;
     }
-    if (m->bsize < 1024 || m->bsize > 4096 || m->ninodes == 0) {
+    if (m->log_zone >= 16 || m->bsize < 1024 || m->bsize > 4096 || m->ninodes == 0) {
         close(fd);
         free(m);
         snprintf(err, errlen, "minix filesystem cannot be read");
