@@ -290,6 +290,13 @@ static int inflate_argv(char **argv, const char *dest, char *err, size_t errlen)
 static int decompress(const char *format, const char *src, const char *dest, const fm_mount_opts *opt, char *err,
                       size_t errlen)
 {
+    (void)opt;
+    return fm_decompress_file(format, src, dest, err, errlen);
+}
+
+static int decompress_unused(const char *format, const char *src, const char *dest, const fm_mount_opts *opt, char *err,
+                      size_t errlen)
+{
     char threads[16];
     char *argv[8];
     int nthreads = inflate_threads(opt);
@@ -520,45 +527,13 @@ static int try_tar(const char *src, const char *dest, const char *pass, int thre
 static int extract_once(const char *fmt, const char *src, const char *dest, const char *pass, int threads, char *err,
                         size_t errlen)
 {
-    int (*tools[])(const char *, const char *, const char *, int, char *, size_t) = {try_bsdtar, try_7z, try_unrar,
-                                                                                    try_unzip, try_tar};
-    int i;
-
-    /* 7z can unpack its own format on several cores. Other formats stay with bsdtar first. */
-    if (fmt && strcmp(fmt, "7z") == 0) {
-        tools[0] = try_7z;
-        tools[1] = try_bsdtar;
-    }
-    int attempted = 0;
-    char kept[FM_ERR_MAX];
-
-    kept[0] = '\0';
+    (void)threads;
     if (reset_dir(dest) != 0) {
         snprintf(err, errlen, "cannot create %s", dest);
         return -1;
     }
-    for (i = 0; i < 5; i++) {
-        int rc = tools[i](src, dest, pass, threads, err, errlen);
-        if (rc == 1)
-            continue;
-        attempted = 1;
-        if (rc == 0 && dir_nonempty(dest))
-            return 0;
-        if (err[0] && (!kept[0] || (strstr(err, "pass") && !strstr(kept, "pass"))))
-            snprintf(kept, sizeof kept, "%s", err);
-        if (reset_dir(dest) != 0) {
-            snprintf(err, errlen, "cannot create %s", dest);
-            return -1;
-        }
-    }
-    if (kept[0])
-        snprintf(err, errlen, "%s", kept);
-    if (!attempted) {
-        snprintf(err, errlen,
-                 "%s archives need bsdtar (Arch: libarchive, Debian: libarchive-tools) or 7z",
-                 fmt ? fmt : "these");
-        return -2;
-    }
+    if (fm_extract_archive(fmt, src, dest, pass, err, errlen) == 0 && dir_nonempty(dest))
+        return 0;
     if (!err[0])
         snprintf(err, errlen, "cannot extract %s", fmt ? fmt : "archive");
     return -1;

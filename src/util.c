@@ -6,7 +6,6 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
-#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +23,7 @@ static int login_ids(uid_t *uid, gid_t *gid)
 {
     FILE *fp;
     unsigned long v;
-    struct passwd *pw;
+    char line[256];
 
     fp = fopen("/proc/self/loginuid", "r");
     if (!fp)
@@ -36,12 +35,38 @@ static int login_ids(uid_t *uid, gid_t *gid)
     fclose(fp);
     if (v == (unsigned long)-1 || v > 0xfffffffful)
         return -1;
-    pw = getpwuid((uid_t)v);
-    if (!pw || pw->pw_uid != (uid_t)v)
+    fp = fopen("/etc/passwd", "r");
+    if (!fp)
         return -1;
-    *uid = pw->pw_uid;
-    *gid = pw->pw_gid;
-    return 0;
+    while (fgets(line, sizeof line, fp)) {
+        char *p = line;
+        char *uidtxt;
+        char *gidtxt;
+        int col = 0;
+        while (*p && col < 2) {
+            if (*p == ':')
+                col++;
+            p++;
+        }
+        uidtxt = p;
+        while (*p && *p != ':')
+            p++;
+        if (*p != ':')
+            continue;
+        *p++ = '\0';
+        gidtxt = p;
+        while (*p && *p != ':')
+            p++;
+        *p = '\0';
+        if (strtoul(uidtxt, NULL, 10) == v) {
+            *uid = (uid_t)v;
+            *gid = (gid_t)strtoul(gidtxt, NULL, 10);
+            fclose(fp);
+            return 0;
+        }
+    }
+    fclose(fp);
+    return -1;
 }
 
 void fm_invoking_user(uid_t *uid, gid_t *gid)
@@ -68,29 +93,6 @@ void fm_invoking_user(uid_t *uid, gid_t *gid)
     *gid = getgid();
 }
 
-static int sudo_passwordless(void)
-{
-    pid_t pid;
-    int status = 1;
-    pid = fork();
-    if (pid < 0)
-        return 0;
-    if (pid == 0) {
-        int fd = open("/dev/null", O_RDWR);
-        if (fd >= 0) {
-            dup2(fd, STDOUT_FILENO);
-            dup2(fd, STDERR_FILENO);
-            if (fd > STDERR_FILENO)
-                close(fd);
-        }
-        execlp("sudo", "sudo", "-n", "true", (char *)NULL);
-        _exit(127);
-    }
-    if (waitpid(pid, &status, 0) < 0)
-        return 0;
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-
 static int self_exe(char *buf, size_t len)
 {
     ssize_t n = readlink("/proc/self/exe", buf, len - 1);
@@ -102,31 +104,11 @@ static int self_exe(char *buf, size_t len)
 
 int fm_ensure_root(int argc, char **argv)
 {
-    char exe[PATH_MAX];
-    char **nav;
-    int i;
-    int n;
+    (void)argc;
+    (void)argv;
     if (geteuid() == 0)
         return 0;
-    if (argc < 1 || !argv || self_exe(exe, sizeof exe) != 0) {
-        fprintf(stderr, "cannot re-run this program with sudo\n");
-        return -1;
-    }
-    nav = calloc((size_t)argc + 4, sizeof *nav);
-    if (!nav)
-        return -1;
-    n = 0;
-    nav[n++] = "sudo";
-    if (sudo_passwordless())
-        nav[n++] = "-n";
-    nav[n++] = "--";
-    nav[n++] = exe;
-    for (i = 1; i < argc; i++)
-        nav[n++] = argv[i];
-    nav[n] = NULL;
-    execvp("sudo", nav);
-    fprintf(stderr, "cannot run sudo: %s\n", strerror(errno));
-    free(nav);
+    fprintf(stderr, "mount, export, and unmount need root\n");
     return -1;
 }
 
@@ -142,10 +124,8 @@ int fm_run_root(const char *const *args)
     if (self_exe(exe, sizeof exe) != 0)
         return 127;
     if (geteuid() != 0) {
-        nav[n++] = "sudo";
-        if (sudo_passwordless())
-            nav[n++] = "-n";
-        nav[n++] = "--";
+        fprintf(stderr, "mount, export, and unmount need root\n");
+        return 1;
     }
     nav[n++] = exe;
     for (i = 0; args && args[i] && n < cap; i++)
@@ -157,10 +137,7 @@ int fm_run_root(const char *const *args)
     if (pid < 0)
         return 127;
     if (pid == 0) {
-        if (geteuid() == 0)
-            execv(exe, (char *const *)nav);
-        else
-            execvp("sudo", (char *const *)nav);
+        execv(exe, (char *const *)nav);
         _exit(127);
     }
     if (waitpid(pid, &status, 0) < 0)
@@ -810,7 +787,8 @@ int fm_parse_region(const char *text, uint64_t *offset, uint64_t *length, int *p
     return 0;
 }
 
-int fm_parse_part(const char *text, uint64_t *offset, int *partno, int *imageno, char *type, size_t typelen)
+int fm_parse_part(const char *text, uint64_t *offset, uint64_t *length, int *partno, int *imageno, char *type,
+                  size_t typelen)
 {
     char left[80];
     const char *start;
@@ -838,8 +816,6 @@ int fm_parse_part(const char *text, uint64_t *offset, int *partno, int *imageno,
         return -1;
     memcpy(left, start, n);
     left[n] = '\0';
-    if (strchr(left, ':') || strchr(left, '+'))
-        return -1;
     spec = left;
     if ((spec[0] == 'i' || spec[0] == 'I') && isdigit((unsigned char)spec[1])) {
         char *end = NULL;
@@ -857,9 +833,11 @@ int fm_parse_part(const char *text, uint64_t *offset, int *partno, int *imageno,
         n--;
     if (n == 0 || n >= typelen || memchr(fstype, ',', n))
         return -1;
-    if (fm_parse_region(spec, &off, &len, &part) != 0 || len != 0)
+    if (fm_parse_region(spec, &off, &len, &part) != 0)
         return -1;
     *offset = off;
+    if (length)
+        *length = len;
     *partno = part;
     if (imageno)
         *imageno = image;

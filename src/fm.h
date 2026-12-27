@@ -158,7 +158,8 @@ void fm_write_info_json(FILE *fp, const fm_probe_info *probe, const char *mountp
                         const fm_mount_report *rep);
 int fm_write_hashcat(FILE *fp, const fm_probe_info *probe);
 int fm_parse_region(const char *text, uint64_t *offset, uint64_t *length, int *partno);
-int fm_parse_part(const char *text, uint64_t *offset, int *partno, int *imageno, char *type, size_t typelen);
+int fm_parse_part(const char *text, uint64_t *offset, uint64_t *length, int *partno, int *imageno, char *type,
+                  size_t typelen);
 int fm_ewf_media_md5(const char *path, char out[33], char *err, size_t errlen);
 int fm_detect_format(const char *path, char *format, size_t formatlen, uint64_t *size_out, char *err,
                      size_t errlen);

@@ -48,111 +48,58 @@ static void usage(FILE *fp)
             "|   __| .'| | | . | .'|  _| '_| | | | . | | |   |  _| -_|  _|\n"
             "|__|  |__,|_|_|___|__,|___|_,_|_|_|_|___|___|_|_|_| |___|_|\n"
             "Version %s\n"
-            "Mount disk images and live disks read-only and expose their partitions.\n"
+            "Read-only mount and export of disk images and live disks.\n"
             "\n"
             "Usage:\n"
             "  fallbackmounter                         interactive session\n"
-            "  fallbackmounter mount [options] [--passphrase TEXT] [--pass-list FILE] IMAGE [DIR]\n"
-            "  fallbackmounter mount -m|--multi [options] [--passphrase TEXT] [--pass-list FILE] IMAGE IMAGE... [DIR]\n"
-            "  fallbackmounter export [options] [--passphrase TEXT] [--pass-list FILE] IMAGE... TARGETDIR\n"
-            "  fallbackmounter umount [--lazy] DIR\n"
+            "  fallbackmounter mount [options] IMAGE [DIR]\n"
+            "  fallbackmounter mount -m|--multi [options] IMAGE IMAGE... [DIR]\n"
+            "  fallbackmounter export [options] IMAGE... TARGETDIR\n"
+            "  fallbackmounter umount [--lazy] DIR|IMAGE\n"
             "  fallbackmounter probe [-j|--json] [--passphrase TEXT] [--pass-list FILE] IMAGE...\n"
-            "  fallbackmounter sessions\n"
-            "  fallbackmounter doctor\n"
-            "  fallbackmounter --self-test\n"
-            "  fallbackmounter --help\n"
+            "  fallbackmounter sessions | doctor | --self-test | -h | -V\n"
             "\n"
-            "mount and export options:\n"
-            "  -m, --multi         mount several images as one session\n"
-            "  -p, --part PART,TYPE\n"
-            "                      mount this partition or offset as TYPE (repeatable)\n"
-            "                      p1 is partition 1; 2048 is a byte offset; 0x800 is hex;\n"
-            "                      b20 is block 20 (512 bytes). fat32 is vfat. auto detects\n"
-            "                      the type. On --multi, i1p1 is partition 1 of image 1\n"
-            "  -t, --type TYPE     use this filesystem type instead of the detected one\n"
-            "  -o, --offset OFF    mount the bytes at OFF (OFF, OFF:LENGTH, or OFF+LENGTH)\n"
-            "                      a number is bytes; 0x is hex; b4 is block 4 (512 bytes);\n"
-            "                      p2 is the start of detected partition 2\n"
-            "  --key-file FILE     try this LUKS key file on each LUKS volume (repeatable)\n"
-            "  --passphrase TEXT   try TEXT on each LUKS volume, BitLocker volume, and\n"
-            "                      encrypted archive (repeatable)\n"
-            "  --pass-list FILE    try each line of FILE on those volumes and archives\n"
-            "  --scan-lost         scan the whole source for lost volumes (default)\n"
-            "  --scan-step BYTES   lost-volume scan step (default 512)\n"
-            "  --raid-level N      reconstruct RAID 0, 1, 4, 5, 6, or 10\n"
-            "  --raid-order LIST   member order, for example p1,p2,missing,p3\n"
-            "  --chunk BYTES       RAID chunk size in bytes, or with a K/M suffix\n"
-            "  --parity-layout NAME\n"
-            "                      left-asymmetric, right-asymmetric, left-symmetric,\n"
-            "                      or right-symmetric\n"
-            "  --missing-member N  RAID slot that is absent (0-based)\n"
-            "  --apfs-volume NAME  open this APFS volume\n"
-            "  --btrfs-subvol NAME open this btrfs subvolume\n"
-            "  --zfs-dataset NAME  open this ZFS dataset\n"
+            "Mount:\n"
+            "  /run/media/<name>p1 ...          or DIR/<name>p1 ...\n"
+            "  <name>_info.txt, <name>_info.json\n"
+            "  <name>p1s1  shadow copy    <name>md0  RAID\n"
+            "  <name>ldm0  LDM            <name>p1v1 extra volume    <name>o1  offset\n"
+            "  DIR is the last argument when it is an empty directory\n"
+            "  Default: rebuild LVM, RAID, and LDM, decrypt LUKS and BitLocker,\n"
+            "  then mount every mountable partition. A BitLocker clear key opens\n"
+            "  without a password. -p mounts only the named volumes.\n"
             "\n"
-            "export options:\n"
-            "  --maxhashsize SIZE  hash files up to SIZE (default 1 GiB; 0, 1K, 1M, 1G)\n"
-            "  --depth N           open archives and virtual disks nested N levels deep\n"
-            "                      (default 16; 0 does not open them)\n"
-            "  --jobs N            use N threads (default: one per core, leaving one free)\n"
-            "  --no-carving        copy files and do not carve\n"
-            "  --carving-only      carve and do not copy filesystem trees\n"
-            "  --signatures FILE   use this PRONOM signature file\n"
+            "Options:\n"
+            "  -m, --multi              one session; RAID, LVM, and LDM span every image\n"
+            "  -p, --part PART,TYPE     PART: p1, i1p1, 2048, 0x800, b20, 1M:32M\n"
+            "                           TYPE: auto, ntfs, vfat, fat32, or another reader\n"
+            "  --key-file FILE          LUKS key file or BitLocker startup key\n"
+            "  --passphrase TEXT        LUKS, BitLocker, or encrypted archive\n"
+            "  --pass-list FILE         one password per line\n"
+            "  --scan-step BYTES        lost-volume scan step (default 512)\n"
+            "  --raid-level N           0, 1, 4, 5, 6, or 10\n"
+            "  --raid-order LIST        for example p1,p2,missing,p3\n"
+            "  --chunk BYTES            RAID chunk size\n"
+            "  --parity-layout NAME     left-asymmetric, right-asymmetric,\n"
+            "                           left-symmetric, or right-symmetric\n"
+            "  --missing-member N       absent RAID slot, counted from 0\n"
+            "  --apfs-volume NAME       open this APFS volume\n"
+            "  --btrfs-subvol NAME      open this btrfs subvolume\n"
+            "  --zfs-dataset NAME       open this ZFS dataset\n"
             "\n"
-            "Sources may be EWF, raw images, split images, virtual disks, archives,\n"
-            "and live block devices. A live disk is opened read-only and the kernel\n"
-            "read-only flag is set. The source is never opened for writing.\n",
+            "Export:\n"
+            "  TARGETDIR/MD5_content_p1, MD5_meta_p1, MD5_info.txt, MD5_info.json\n"
+            "  Carving is on by default: MD5_content_carved, MD5_content_p1_carved\n"
+            "  --maxhashsize SIZE       hash files up to SIZE (default 1 GiB)\n"
+            "  --depth N                nested archives and disks (default 16)\n"
+            "  --jobs N                 worker threads\n"
+            "  --no-carving             copy files only\n"
+            "  --carving-only           carve only\n"
+            "  --signatures FILE        PRONOM signature file\n"
+            "\n"
+            "Sources: EWF, raw, split, virtual disk, archive, live block device.\n"
+            "The source is opened read-only. Mount, export, and umount need root.\n",
             FM_VERSION);
-    fprintf(fp,
-            "-m/--multi mounts several images as one session. RAID, LVM, and dynamic\n"
-            "disks are found and rebuilt across every image in that session.\n"
-            "Without -p, every mountable partition is mounted.\n"
-            "Without DIR, each volume is its own mount under /run/media:\n"
-            "  /run/media/<image-name>p1, /run/media/<image-name>p2, ...\n"
-            "With DIR, each volume is mounted as DIR/<image-name>p1, DIR/<image-name>p2, ...\n"
-            "DIR is used when the last argument is an empty directory. Missing parent\n"
-            "directories are created if needed.\n"
-            "NTFS volume shadow copies are rebuilt as p1s1, p1s2, ...\n"
-            "Linux RAID is assembled read-only as md0, md1, ...\n"
-            "If mdadm cannot assemble the array, it is reconstructed read-only.\n"
-            "Lost volumes are published beside the partition table.\n"
-            "APFS volumes, btrfs subvolumes, and ZFS datasets are p1v1, p1v2, ...\n"
-            "Windows dynamic disks are assembled read-only as ldm0, ldm1, ...\n"
-            "LVM, RAID, LDM, LUKS, and BitLocker are opened whenever they are found.\n"
-            "probe prints the structure the program assumes. -j writes it as JSON.\n"
-            "-p/--part PART,TYPE mounts that partition or offset as TYPE.\n"
-            "TYPE auto detects the filesystem. On --multi, i1p1 is image 1 partition 1.\n"
-            "-t and -o mount that image with a chosen type and byte offset instead.\n"
-            "umount accepts DIR, one of the volume mounts, or the image path.\n");
-    fprintf(fp,
-            "export IMAGE... TARGETDIR copies every readable volume into\n"
-            "TARGETDIR/MD5_content_p1, MD5_content_p2, ... and writes JSON metadata into\n"
-            "TARGETDIR/MD5_meta_p1, MD5_meta_p2, .... The MD5 is taken from the EWF\n"
-            "metadata. A volume that spans images is span_content_md0. Each file's JSON has its original path,\n"
-            "type, filesystem fields, and MD5 and SHA1. Files larger than 1 GiB are\n"
-            "copied without a hash unless --maxhashsize sets another limit.\n"
-            "NTFS shadow copies are exported as MD5_content_p1s1, p1s2, and so on.\n"
-            "By default export also carves the image, each partition, and unknown\n"
-            "container files. Carved files go into TARGETDIR/MD5_content_carved and\n"
-            "TARGETDIR/MD5_content_p1_carved, with JSON metadata beside them.\n"
-            "--no-carving skips carving. --carving-only carves and skips the file copy.\n"
-            "The signature file is share/pronom-binary-signature.xml.\n"
-            "--signatures FILE selects another copy.\n"
-            "TARGETDIR/MD5_info.txt and TARGETDIR/MD5_info.json describe each image\n"
-            "and include its EWF metadata.\n"
-            "An archive or virtual disk copied from a volume is also opened. Its\n"
-            "contents are written beside that file in a directory named\n"
-            "ARCHIVENAME.content (ARCHIVENAME.content1 if that name is taken).\n"
-            "A virtual disk is analyzed like the source image. --depth sets how\n"
-            "many nested archives are opened. The default is 16. --jobs sets\n"
-            "how many threads do that work.\n"
-            "Files under the content and meta directories are owned by the user who started the\n"
-            "program. That user can read and write them, and no file is executable.\n"
-            "The JSON keeps the original owner, mode, and timestamps.\n"
-            "The destination is a normal directory. Nothing stays mounted.\n"
-            "Mount, export, and unmount use sudo when this program is not root.\n"
-            "A sudo password is requested only when sudo requires one.\n"
-            "A terminal shows one progress line on standard output, updated once a second.\n");
 }
 
 static pthread_mutex_t cli_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -489,14 +436,11 @@ static int add_key_file(const char **keys, int *nkeys, const char *path)
 
 static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regions, int *nregions, int *parts,
                      int *nparts, char *pass_store, const char **passes, int *npasses, const char **key_files,
-                     int *nkey_files, const char **pos, int *npos, int poscap, const char **signatures,
-                     char *saved_type, int hash_opt, int min_pos)
+                     int *nkey_files, const char **pos, int *npos, int poscap, const char **signatures, int hash_opt,
+                     int min_pos)
 {
     int i;
-    int saw_p = 0;
-    int saw_other = 0;
 
-    saved_type[0] = '\0';
     *npos = 0;
     for (i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--key-file") == 0 || strncmp(argv[i], "--key-file=", 11) == 0) {
@@ -718,16 +662,13 @@ static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regio
                    strcmp(argv[i], "--part") == 0 || strncmp(argv[i], "--part=", 7) == 0) {
             const char *value = NULL;
             uint64_t off = 0;
+            uint64_t len = 0;
             int partno = 0;
             int imageno = 0;
             if (strncmp(argv[i], "-p=", 3) == 0)
                 value = argv[i] + 3;
             else if (strncmp(argv[i], "--part=", 7) == 0)
                 value = argv[i] + 7;
-            if (saw_other) {
-                fprintf(stderr, "use -p/--part on its own, without -t or -o\n");
-                return 2;
-            }
             if (!value) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "%s needs PART,TYPE\n", argv[i]);
@@ -737,7 +678,7 @@ static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regio
             }
             memset(&regions[*nregions], 0, sizeof regions[0]);
             if (*nregions >= FM_PART_MAX ||
-                fm_parse_part(value, &off, &partno, &imageno, regions[*nregions].type,
+                fm_parse_part(value, &off, &len, &partno, &imageno, regions[*nregions].type,
                               sizeof regions[0].type) != 0) {
                 fprintf(stderr, "cannot parse -p/--part %s\n", value);
                 return 2;
@@ -745,60 +686,9 @@ static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regio
             if (strcasecmp(regions[*nregions].type, "auto") == 0)
                 regions[*nregions].type[0] = '\0';
             regions[*nregions].offset = off;
-            regions[*nregions].length = 0;
-            regions[*nregions].partno = partno;
-            regions[*nregions].imageno = imageno;
-            (*nregions)++;
-            saw_p = 1;
-        } else if (strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--type") == 0 ||
-                   strncmp(argv[i], "--type=", 7) == 0) {
-            const char *value = strncmp(argv[i], "--type=", 7) == 0 ? argv[i] + 7 : NULL;
-            if (saw_p) {
-                fprintf(stderr, "use -p/--part on its own, without -t or -o\n");
-                return 2;
-            }
-            saw_other = 1;
-            if (!value) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "%s needs a filesystem type\n", argv[i]);
-                    return 2;
-                }
-                value = argv[++i];
-            }
-            if (!value[0] || strlen(value) >= sizeof regions[0].type) {
-                fprintf(stderr, "type %s is not usable\n", value);
-                return 2;
-            }
-            if (*nregions > 0 && regions[*nregions - 1].type[0] == '\0')
-                snprintf(regions[*nregions - 1].type, sizeof regions[0].type, "%s", value);
-            else
-                snprintf(saved_type, 32, "%s", value);
-        } else if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--offset") == 0 ||
-                   strncmp(argv[i], "--offset=", 9) == 0) {
-            const char *value = strncmp(argv[i], "--offset=", 9) == 0 ? argv[i] + 9 : NULL;
-            uint64_t off = 0;
-            uint64_t len = 0;
-            int partno = 0;
-            if (!value) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "%s needs an offset\n", argv[i]);
-                    return 2;
-                }
-                value = argv[++i];
-            }
-            if (saw_p) {
-                fprintf(stderr, "use -p/--part on its own, without -t or -o\n");
-                return 2;
-            }
-            if (*nregions >= FM_PART_MAX || fm_parse_region(value, &off, &len, &partno) != 0) {
-                fprintf(stderr, "cannot parse offset %s\n", value);
-                return 2;
-            }
-            saw_other = 1;
-            memset(&regions[*nregions], 0, sizeof regions[0]);
-            regions[*nregions].offset = off;
             regions[*nregions].length = len;
             regions[*nregions].partno = partno;
+            regions[*nregions].imageno = imageno;
             (*nregions)++;
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "unknown option %s\n", argv[i]);
@@ -814,15 +704,11 @@ static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regio
         usage(stderr);
         return 2;
     }
-    for (i = 0; i < *nregions; i++) {
-        if (regions[i].type[0] == '\0' && saved_type[0])
-            snprintf(regions[i].type, sizeof regions[i].type, "%s", saved_type);
-    }
     opt->key_files = *nkey_files ? key_files : NULL;
     opt->nkey_files = *nkey_files;
     opt->passphrases = *npasses ? passes : NULL;
     opt->npassphrases = *npasses;
-    opt->force_type = *nregions == 0 && saved_type[0] ? saved_type : NULL;
+    opt->force_type = NULL;
     opt->regions = *nregions ? regions : NULL;
     opt->nregions = *nregions;
     opt->only_parts = *nparts ? parts : NULL;
@@ -899,7 +785,6 @@ static int cmd_mount(int argc, char **argv)
     int nkey_files = 0;
     const char *pos[9];
     int npos = 0;
-    char saved_type[32];
     char err[FM_ERR_MAX];
     char **args = NULL;
     int nargs = 0;
@@ -934,7 +819,7 @@ static int cmd_mount(int argc, char **argv)
     opt.try_raid = 1;
     opt.try_ldm = 1;
     status = parse_job(nargs, args, &opt, regions, &nregions, parts, &nparts, pass_store, passes, &npasses, key_files,
-                       &nkey_files, pos, &npos, 9, NULL, saved_type, 0, 1);
+                       &nkey_files, pos, &npos, 9, NULL, 0, 1);
     free(args);
     if (status != 0) {
         wipe_passwords(pass_store);
@@ -1097,7 +982,6 @@ static int cmd_export(int argc, char **argv)
     const char *pos[9];
     int npos = 0;
     const char *sig = NULL;
-    char saved_type[32];
     char err[FM_ERR_MAX];
     int status;
     int i;
@@ -1116,7 +1000,7 @@ static int cmd_export(int argc, char **argv)
     opt.try_raid = 1;
     opt.try_ldm = 1;
     status = parse_job(argc, argv, &opt, regions, &nregions, parts, &nparts, pass_store, passes, &npasses, key_files,
-                       &nkey_files, pos, &npos, 9, &sig, saved_type, 1, 2);
+                       &nkey_files, pos, &npos, 9, &sig, 1, 2);
     if (status != 0) {
         wipe_passwords(pass_store);
         return status;

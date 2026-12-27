@@ -1,6 +1,7 @@
 #include "internal.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 void fm_hash_init(fm_hash *h)
@@ -267,6 +268,22 @@ void fm_hash_hex(const fm_hash *in, char md5[33], char sha1[41])
         raw[i * 4 + 3] = (uint8_t)h.sha1[i];
     }
     put_hex(sha1, raw, 20);
+}
+
+void fm_sha1(const void *data, size_t n, uint8_t out[20])
+{
+    fm_hash h;
+    char hex[41];
+    char md5[33];
+    int i;
+    fm_hash_init(&h);
+    fm_hash_update(&h, data, n);
+    fm_hash_hex(&h, md5, hex);
+    for (i = 0; i < 20; i++) {
+        unsigned v = 0;
+        sscanf(hex + i * 2, "%2x", &v);
+        out[i] = (uint8_t)v;
+    }
 }
 
 int fm_parse_hash_size(const char *text, uint64_t *out)

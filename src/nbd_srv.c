@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -210,6 +211,9 @@ static void child_log(const char *logfile)
         close(logfd);
 }
 
+static int nbd_index_of(const char *dev);
+static int nbd_already_bound(const char *devpath);
+
 static int nbd_run(const char *devpath, uint64_t size, int (*pread)(void *, uint8_t *, uint32_t, uint64_t), void *ctx)
 {
     struct nbd_conn conn;
@@ -247,6 +251,11 @@ static int nbd_run(const char *devpath, uint64_t size, int (*pread)(void *, uint
     nbd = open(devpath, O_RDWR | O_CLOEXEC);
     if (nbd < 0) {
         fprintf(stderr, "open %s: %s\n", devpath, strerror(errno));
+        failed = 1;
+        goto stop;
+    }
+    if (nbd_already_bound(devpath)) {
+        fprintf(stderr, "%s is already serving a disk\n", devpath);
         failed = 1;
         goto stop;
     }
@@ -348,6 +357,36 @@ static int nbd_child_vss(const char *device, int store, const char *devpath, con
     return rc;
 }
 
+struct bde_read {
+    fm_bde *bde;
+};
+
+static int pread_bde(void *ctx, uint8_t *buf, uint32_t len, uint64_t off)
+{
+    struct bde_read *br = ctx;
+    return fm_bde_pread(br->bde, buf, len, off) < 0 ? -1 : 0;
+}
+
+static int nbd_child_bde(const char *device, const char *secret, const char *key_file, const char *devpath,
+                         const char *logfile)
+{
+    char err[FM_ERR_MAX];
+    fm_bde *bde = NULL;
+    struct bde_read br;
+    int rc;
+
+    child_log(logfile);
+    if (fm_bde_open(device, secret, key_file, &bde, err, sizeof err) != 0 || !bde) {
+        fprintf(stderr, "%s\n", err[0] ? err : "BitLocker volume is locked");
+        fm_bde_close(bde);
+        return 1;
+    }
+    br.bde = bde;
+    rc = nbd_run(devpath, fm_bde_size(bde), pread_bde, &br);
+    fm_bde_close(bde);
+    return rc;
+}
+
 static int nbd_lock_fd = -1;
 static pthread_mutex_t nbd_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -377,30 +416,68 @@ static int nbd_is_ro(int index)
     return ro == 1;
 }
 
+static int nbd_node_ready(int index, const char *node)
+{
+    char path[64];
+    char line[64];
+    struct stat st;
+    unsigned maj = 0, min = 0;
+    int fd;
+    FILE *f;
+
+    snprintf(path, sizeof path, "/sys/block/nbd%d/dev", index);
+    f = fopen(path, "r");
+    if (!f)
+        return 0;
+    if (!fgets(line, (int)sizeof line, f)) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    if (sscanf(line, "%u:%u", &maj, &min) != 2)
+        return 0;
+    if (stat(node, &st) != 0 || !S_ISBLK(st.st_mode))
+        return 0;
+    if (major(st.st_rdev) != maj || minor(st.st_rdev) != min)
+        return 0;
+    fd = open(node, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    close(fd);
+    return 1;
+}
+
+static int nbd_already_bound(const char *devpath)
+{
+    int index = nbd_index_of(devpath);
+    unsigned long long pid = 0;
+    unsigned long long sectors = 0;
+
+    if (index < 0)
+        return 0;
+    if (nbd_sysfs_ull(index, "pid", &pid) == 0 && pid > 0)
+        return 1;
+    if (nbd_sysfs_ull(index, "size", &sectors) == 0 && sectors > 0)
+        return 1;
+    return 0;
+}
+
 static int load_nbd_module(char *err, size_t errlen)
 {
-    char *attempts[] = {"modprobe", "/usr/sbin/modprobe", "/sbin/modprobe", "/usr/bin/modprobe", NULL};
-    char local[256];
     int i;
 
-    if (access("/sys/block/nbd0/size", F_OK) == 0)
+    if (access("/sys/block/nbd0/size", F_OK) == 0) {
+        fm_ensure_nbd_nodes();
         return 0;
-    local[0] = '\0';
-    for (i = 0; attempts[i]; i++) {
-        char *argv[] = {attempts[i], "nbd", NULL};
-        local[0] = '\0';
-        if (access(attempts[i], X_OK) != 0 && strchr(attempts[i], '/') != NULL)
-            continue;
-        if (fm_exec_ok(argv, NULL, local, sizeof local) == 0)
-            break;
     }
+    fm_load_kernel_module("nbd");
     for (i = 0; i < 30 && access("/sys/block/nbd0/size", F_OK) != 0; i++)
         usleep(50000);
     if (access("/sys/block/nbd0/size", F_OK) != 0) {
-        fm_trim_trailing(local);
-        snprintf(err, errlen, "cannot load the nbd kernel module%s%s", local[0] ? ": " : "", local);
+        snprintf(err, errlen, "the kernel nbd driver is required");
         return -1;
     }
+    fm_ensure_nbd_nodes();
     return 0;
 }
 
@@ -455,6 +532,8 @@ int fm_nbd_find_free(char *dev, size_t devlen, char *err, size_t errlen)
         if (nbd_sysfs_ull(i, "size", &sectors) != 0)
             continue;
         if (sectors != 0)
+            continue;
+        if (!nbd_node_ready(i, node))
             continue;
         snprintf(dev, devlen, "%s", node);
         return 0;
@@ -582,10 +661,6 @@ int fm_nbd_serve_vss(const char *device, int store, const char *logfile, char *d
         snprintf(err, errlen, "internal error: missing shadow copy device");
         return -1;
     }
-    if (strncmp(device, "/dev/nbd", 8) == 0) {
-        snprintf(err, errlen, "refusing to rebuild a shadow copy from %s", device);
-        return -1;
-    }
     if (fm_nbd_find_free(node, sizeof node, err, errlen) != 0)
         return -1;
 
@@ -608,6 +683,56 @@ int fm_nbd_serve_vss(const char *device, int store, const char *logfile, char *d
         log_line(logfile, msg, sizeof msg);
         if (msg[0])
             snprintf(err, errlen, "shadow copy device failed: %s", msg);
+        fm_nbd_claim_done();
+        fm_nbd_disconnect(node);
+        kill(pid, SIGTERM);
+        usleep(200000);
+        if (waitpid(pid, &st, WNOHANG) == 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+        }
+        return -1;
+    }
+    fm_nbd_claim_done();
+    snprintf(dev, devlen, "%s", node);
+    if (pid_out)
+        *pid_out = pid;
+    return 0;
+}
+
+int fm_nbd_serve_bde(const char *device, const char *secret, const char *key_file, const char *logfile,
+                     char *dev, size_t devlen, pid_t *pid_out, char *err, size_t errlen)
+{
+    pid_t pid;
+    int st = 0;
+    char node[32];
+
+    if (!device || !device[0] || !dev || devlen < 16) {
+        snprintf(err, errlen, "internal error: missing BitLocker device");
+        return -1;
+    }
+    if (fm_nbd_find_free(node, sizeof node, err, errlen) != 0)
+        return -1;
+
+    pid = fork();
+    if (pid < 0) {
+        fm_nbd_claim_done();
+        snprintf(err, errlen, "fork: %s", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        signal(SIGHUP, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+        signal(SIGPIPE, SIG_IGN);
+        setsid();
+        _exit(nbd_child_bde(device, secret, key_file, node, logfile));
+    }
+
+    if (fm_nbd_wait_connected(node, pid, err, errlen) != 0) {
+        char msg[400];
+        log_line(logfile, msg, sizeof msg);
+        if (msg[0])
+            snprintf(err, errlen, "BitLocker device failed: %s", msg);
         fm_nbd_claim_done();
         fm_nbd_disconnect(node);
         kill(pid, SIGTERM);
@@ -666,6 +791,222 @@ int fm_nbd_serve_raid(const char *specfile, const char *logfile, char *dev, size
             kill(pid, SIGKILL);
             waitpid(pid, &st, 0);
         }
+        return -1;
+    }
+    fm_nbd_claim_done();
+    snprintf(dev, devlen, "%s", node);
+    if (pid_out)
+        *pid_out = pid;
+    return 0;
+}
+
+struct luks_read {
+    fm_luks *lk;
+};
+
+static int pread_luks(void *ctx, uint8_t *buf, uint32_t len, uint64_t off)
+{
+    struct luks_read *lr = ctx;
+    return fm_luks_pread(lr->lk, buf, len, off) < 0 ? -1 : 0;
+}
+
+static int nbd_child_luks(const char *device, const char *secret, const char *key_file, const char *devpath,
+                          const char *logfile)
+{
+    char err[FM_ERR_MAX];
+    fm_luks *lk;
+    struct luks_read lr;
+    int rc;
+
+    child_log(logfile);
+    lk = fm_luks_open(device, secret, key_file, err, sizeof err);
+    if (!lk) {
+        fprintf(stderr, "%s\n", err[0] ? err : "LUKS volume is locked");
+        return 1;
+    }
+    lr.lk = lk;
+    rc = nbd_run(devpath, fm_luks_size(lk), pread_luks, &lr);
+    fm_luks_close(lk);
+    return rc;
+}
+
+int fm_nbd_serve_luks(const char *device, const char *secret, const char *key_file, const char *logfile, char *dev,
+                      size_t devlen, pid_t *pid_out, char *err, size_t errlen)
+{
+    pid_t pid;
+    int st = 0;
+    char node[32];
+
+    if (fm_nbd_find_free(node, sizeof node, err, errlen) != 0)
+        return -1;
+    pid = fork();
+    if (pid < 0) {
+        fm_nbd_claim_done();
+        snprintf(err, errlen, "fork: %s", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        signal(SIGHUP, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+        signal(SIGPIPE, SIG_IGN);
+        setsid();
+        _exit(nbd_child_luks(device, secret, key_file, node, logfile));
+    }
+    if (fm_nbd_wait_connected(node, pid, err, errlen) != 0) {
+        fm_nbd_claim_done();
+        fm_nbd_disconnect(node);
+        kill(pid, SIGTERM);
+        waitpid(pid, &st, 0);
+        return -1;
+    }
+    fm_nbd_claim_done();
+    snprintf(dev, devlen, "%s", node);
+    if (pid_out)
+        *pid_out = pid;
+    return 0;
+}
+
+struct lvm_read {
+    fm_lvm *lv;
+    int index;
+};
+
+static int pread_lvm(void *ctx, uint8_t *buf, uint32_t len, uint64_t off)
+{
+    struct lvm_read *lr = ctx;
+    return fm_lvm_pread(lr->lv, lr->index, buf, len, off) < 0 ? -1 : 0;
+}
+
+static int nbd_child_lvm(const char *devlist, int index, const char *devpath, const char *logfile)
+{
+    char err[FM_ERR_MAX];
+    const char *devs[32];
+    char copy[FM_PATH_MAX * 4];
+    char *save = NULL;
+    char *tok;
+    int n = 0;
+    fm_lvm *lv;
+    struct lvm_read lr;
+    int rc;
+
+    child_log(logfile);
+    snprintf(copy, sizeof copy, "%s", devlist);
+    for (tok = strtok_r(copy, "\n", &save); tok && n < 32; tok = strtok_r(NULL, "\n", &save))
+        devs[n++] = tok;
+    lv = fm_lvm_open(devs, n, err, sizeof err);
+    if (!lv) {
+        fprintf(stderr, "%s\n", err[0] ? err : "LVM volume is closed");
+        return 1;
+    }
+    lr.lv = lv;
+    lr.index = index;
+    rc = nbd_run(devpath, fm_lvm_size(lv, index), pread_lvm, &lr);
+    fm_lvm_close(lv);
+    return rc;
+}
+
+int fm_nbd_serve_lvm(const char **devs, int ndevs, int index, const char *logfile, char *dev, size_t devlen,
+                     pid_t *pid_out, char *err, size_t errlen)
+{
+    pid_t pid;
+    int st = 0;
+    char node[32];
+    char list[FM_PATH_MAX * 4];
+    int i;
+
+    list[0] = '\0';
+    for (i = 0; i < ndevs; i++) {
+        if (i)
+            strncat(list, "\n", sizeof list - strlen(list) - 1);
+        strncat(list, devs[i], sizeof list - strlen(list) - 1);
+    }
+    if (fm_nbd_find_free(node, sizeof node, err, errlen) != 0)
+        return -1;
+    pid = fork();
+    if (pid < 0) {
+        fm_nbd_claim_done();
+        snprintf(err, errlen, "fork: %s", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        signal(SIGHUP, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+        signal(SIGPIPE, SIG_IGN);
+        setsid();
+        _exit(nbd_child_lvm(list, index, node, logfile));
+    }
+    if (fm_nbd_wait_connected(node, pid, err, errlen) != 0) {
+        fm_nbd_claim_done();
+        fm_nbd_disconnect(node);
+        kill(pid, SIGTERM);
+        waitpid(pid, &st, 0);
+        return -1;
+    }
+    fm_nbd_claim_done();
+    snprintf(dev, devlen, "%s", node);
+    if (pid_out)
+        *pid_out = pid;
+    return 0;
+}
+
+struct ldm_read {
+    fm_ldm *ld;
+    int index;
+};
+
+static int pread_ldm(void *ctx, uint8_t *buf, uint32_t len, uint64_t off)
+{
+    struct ldm_read *lr = ctx;
+    return fm_ldm_pread(lr->ld, lr->index, buf, len, off) < 0 ? -1 : 0;
+}
+
+static int nbd_child_ldm(const char *device, int index, const char *devpath, const char *logfile)
+{
+    char err[FM_ERR_MAX];
+    fm_ldm *ld;
+    struct ldm_read lr;
+    int rc;
+
+    child_log(logfile);
+    ld = fm_ldm_open(device, err, sizeof err);
+    if (!ld) {
+        fprintf(stderr, "%s\n", err[0] ? err : "LDM volume is closed");
+        return 1;
+    }
+    lr.ld = ld;
+    lr.index = index;
+    rc = nbd_run(devpath, fm_ldm_size(ld, index), pread_ldm, &lr);
+    fm_ldm_close(ld);
+    return rc;
+}
+
+int fm_nbd_serve_ldm(const char *device, int index, const char *logfile, char *dev, size_t devlen, pid_t *pid_out,
+                     char *err, size_t errlen)
+{
+    pid_t pid;
+    int st = 0;
+    char node[32];
+
+    if (fm_nbd_find_free(node, sizeof node, err, errlen) != 0)
+        return -1;
+    pid = fork();
+    if (pid < 0) {
+        fm_nbd_claim_done();
+        snprintf(err, errlen, "fork: %s", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        signal(SIGHUP, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+        signal(SIGPIPE, SIG_IGN);
+        setsid();
+        _exit(nbd_child_ldm(device, index, node, logfile));
+    }
+    if (fm_nbd_wait_connected(node, pid, err, errlen) != 0) {
+        fm_nbd_claim_done();
+        fm_nbd_disconnect(node);
+        kill(pid, SIGTERM);
+        waitpid(pid, &st, 0);
         return -1;
     }
     fm_nbd_claim_done();

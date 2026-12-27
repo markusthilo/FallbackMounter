@@ -5,8 +5,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/fs.h>
+
+#ifndef BLKGETSIZE64
+#define BLKGETSIZE64 _IOR(0x12, 114, size_t)
+#endif
 
 /*
  * Reconstruct NTFS volume shadow copies from the Microsoft software provider
@@ -683,12 +690,20 @@ int fm_vss_open(const char *path, fm_vss **out, char *err, size_t errlen)
         free(v);
         return -1;
     }
-    end = lseek(v->fd, 0, SEEK_END);
-    if (end < 0) {
-        snprintf(err, errlen, "cannot size %s: %s", path, strerror(errno));
-        goto fail;
+    {
+        struct stat st;
+        uint64_t bytes = 0;
+        if (fstat(v->fd, &st) == 0 && S_ISBLK(st.st_mode) && ioctl(v->fd, BLKGETSIZE64, &bytes) == 0)
+            v->size = bytes;
+        else {
+            end = lseek(v->fd, 0, SEEK_END);
+            if (end < 0) {
+                snprintf(err, errlen, "cannot size %s: %s", path, strerror(errno));
+                goto fail;
+            }
+            v->size = (uint64_t)end;
+        }
     }
-    v->size = (uint64_t)end;
     v->nblocks = v->size / VSS_BLOCK;
     if (v->size < VSS_HEADER + sizeof header) {
         fm_vss_close(v);

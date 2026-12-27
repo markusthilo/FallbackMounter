@@ -1,10 +1,19 @@
 #include "internal.h"
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <linux/fs.h>
+
+#ifndef BLKGETSIZE64
+#define BLKGETSIZE64 _IOR(0x12, 114, size_t)
+#endif
 
 static int read_exact(fm_read_fn rd, void *ctx, void *buf, size_t n, uint64_t off)
 {
@@ -855,11 +864,36 @@ static void fill_detail(fm_read_fn rd, void *ctx, fm_part *part)
     else if (strcmp(part->fs_guess, "refs") == 0)
         detail_set(part, "ReFS, not mounted");
     else if (strcmp(part->fs_guess, "reiserfs") == 0)
-        detail_set(part, "reiserfs");
+        detail_set(part, "reiserfs, read by the program");
     else if (strcmp(part->fs_guess, "ufs") == 0)
-        detail_set(part, "ufs");
+        detail_set(part, "ufs, read by the program");
+    else if (strcmp(part->fs_guess, "hfsplus") == 0)
+        detail_set(part, "hfsplus, read by the program");
+    else if (strcmp(part->fs_guess, "udf") == 0)
+        detail_set(part, "udf, read by the program");
+    else if (strcmp(part->fs_guess, "nilfs2") == 0)
+        detail_set(part, "nilfs2, read by the program");
     else if (strcmp(part->fs_guess, "minix") == 0)
         detail_set(part, "minix");
+}
+
+static int bitlocker_to_go(fm_read_fn rd, void *ctx, const fm_part *part, const uint8_t *boot)
+{
+    uint64_t offs[3];
+    int i;
+
+    offs[0] = fm_le64(boot + 440);
+    offs[1] = fm_le64(boot + 448);
+    offs[2] = fm_le64(boot + 456);
+    for (i = 0; i < 3; i++) {
+        uint8_t meta[8];
+        if (offs[i] < 512 || offs[i] >= vol_span(part) || vol_span(part) - offs[i] < sizeof meta)
+            continue;
+        if (read_exact(rd, ctx, meta, sizeof meta, vol_base(part) + offs[i]) == 0 &&
+            memcmp(meta, "-FVE-FS-", 8) == 0)
+            return 1;
+    }
+    return 0;
 }
 
 static void probe_origin(fm_read_fn rd, void *ctx, fm_part *part)
@@ -883,7 +917,8 @@ static void probe_origin(fm_read_fn rd, void *ctx, fm_part *part)
             guess = "crypto_LUKS";
             break;
         }
-        if (memcmp(b + 3, "-FVE-FS-", 8) == 0 || memcmp(b + 3, "MSWIN4.1", 8) == 0) {
+        if (memcmp(b + 3, "-FVE-FS-", 8) == 0 ||
+            (memcmp(b + 3, "MSWIN4.1", 8) == 0 && bitlocker_to_go(rd, ctx, part, b))) {
             guess = "BitLocker";
             break;
         }
@@ -1088,7 +1123,7 @@ static const char *header_magic(const uint8_t *p, size_t n)
         return "refs";
     if (n >= 11 && memcmp(p + 3, "EXFAT   ", 8) == 0)
         return "exfat";
-    if (n >= 11 && (memcmp(p + 3, "-FVE-FS-", 8) == 0 || memcmp(p + 3, "MSWIN4.1", 8) == 0))
+    if (n >= 11 && memcmp(p + 3, "-FVE-FS-", 8) == 0)
         return "BitLocker";
     if (n >= 7 && memcmp(p, "SPACEDB", 7) == 0)
         return "storage_spaces";
@@ -2477,4 +2512,136 @@ void fm_write_info_json(FILE *fp, const fm_probe_info *probe, const char *mountp
         fputc('\n', fp);
     }
     fprintf(fp, "}\n");
+}
+
+static int identify_read(int fd, void *buf, size_t n, uint64_t off)
+{
+    return pread(fd, buf, n, (off_t)off) == (ssize_t)n ? 0 : -1;
+}
+
+int fm_identify_path(const char *path, char *type, size_t typelen, char *label, size_t labellen)
+{
+    int fd;
+    uint64_t size = 0;
+    uint8_t head[8192];
+    const char *guess = NULL;
+    struct stat st;
+
+    if (type && typelen)
+        type[0] = '\0';
+    if (label && labellen)
+        label[0] = '\0';
+    if (!path)
+        return -1;
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, &st) == 0) {
+        if (S_ISREG(st.st_mode))
+            size = (uint64_t)st.st_size;
+        else if (S_ISBLK(st.st_mode)) {
+            uint64_t bytes = 0;
+            if (ioctl(fd, BLKGETSIZE64, &bytes) == 0)
+                size = bytes;
+        }
+    }
+    memset(head, 0, sizeof head);
+    if (identify_read(fd, head, 512, 0) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (size >= sizeof head)
+        (void)identify_read(fd, head, sizeof head, 0);
+    else if (size > 512)
+        (void)identify_read(fd, head, (size_t)size, 0);
+    if (memcmp(head, "LUKS\xba\xbe", 6) == 0)
+        guess = "crypto_LUKS";
+    else if (memcmp(head + 3, "-FVE-FS-", 8) == 0)
+        guess = "BitLocker";
+    else if (memcmp(head + 3, "MSWIN4.1", 8) == 0) {
+        uint64_t offs[3];
+        int i;
+        offs[0] = fm_le64(head + 440);
+        offs[1] = fm_le64(head + 448);
+        offs[2] = fm_le64(head + 456);
+        for (i = 0; i < 3; i++) {
+            uint8_t meta[8];
+            if (offs[i] < 512 || (size && offs[i] + 8 > size))
+                continue;
+            if (identify_read(fd, meta, sizeof meta, offs[i]) == 0 && memcmp(meta, "-FVE-FS-", 8) == 0) {
+                guess = "BitLocker";
+                break;
+            }
+        }
+    }
+    if (!guess && fm_le32(head) == 0xa92b4efcu && fm_le32(head + 4) == 1)
+        guess = "linux_raid_member";
+    if (!guess && size >= 4096 + 8) {
+        uint8_t sb[8];
+        if (identify_read(fd, sb, sizeof sb, 4096) == 0 && fm_le32(sb) == 0xa92b4efcu && fm_le32(sb + 4) == 1)
+            guess = "linux_raid_member";
+    }
+    if (!guess && size > 512 + 32) {
+        uint8_t lvm[32];
+        if (identify_read(fd, lvm, sizeof lvm, 512) == 0 && memcmp(lvm, "LABELONE", 8) == 0 &&
+            memcmp(lvm + 24, "LVM2 001", 8) == 0)
+            guess = "LVM2_member";
+    }
+    if (!guess && size >= 6 * 512) {
+        uint8_t ph[16];
+        if (identify_read(fd, ph, 8, 6 * 512) == 0 && memcmp(ph, "PRIVHEAD", 8) == 0)
+            guess = "LDM";
+    }
+    if (!guess && size >= 16 * 512) {
+        uint8_t sb[8];
+        uint64_t sectors = size / 512;
+        uint64_t sb_off = ((sectors - 16) & ~7ull) * 512ull;
+        if (identify_read(fd, sb, sizeof sb, sb_off) == 0 && fm_le32(sb) == 0xa92b4efcu && fm_le32(sb + 4) == 1)
+            guess = "linux_raid_member";
+    }
+    if (!guess && size >= 128 * 1024) {
+        uint8_t sb[8];
+        uint64_t sb_off = (size & ~((uint64_t)65536 - 1)) - 65536;
+        if (identify_read(fd, sb, sizeof sb, sb_off) == 0 && fm_le32(sb) == 0xa92b4efcu && fm_le32(sb + 4) == 0)
+            guess = "linux_raid_member";
+    }
+    if (!guess && size >= 512) {
+        uint8_t tail[512];
+        if (identify_read(fd, tail, sizeof tail, size - 512) == 0) {
+            if (memmem(tail, sizeof tail, "Intel Raid ISM Cfg Sig.", 23) != NULL)
+                guess = "isw_raid_member";
+            else if (fm_le32(tail) == 0xde11de11u || memcmp(tail, "\x11\xde\x11\xde", 4) == 0)
+                guess = "ddf_raid_member";
+        }
+    }
+    if (!guess)
+        guess = header_magic(head, sizeof head);
+    if (!guess && size > 1024 + 56) {
+        uint8_t sb[128];
+        if (identify_read(fd, sb, sizeof sb, 1024) == 0 && fm_le16(sb + 56) == 0xef53) {
+            uint32_t incompat = fm_le32(sb + 96);
+            uint32_t compat = fm_le32(sb + 92);
+            if (incompat & (0x40u | 0x80u | 0x200u))
+                guess = "ext4";
+            else if (compat & 0x4u)
+                guess = "ext3";
+            else
+                guess = "ext2";
+            if (label && labellen)
+                copy_text(label, labellen, sb + 120, 16);
+        }
+    }
+    if (guess && type && typelen)
+        snprintf(type, typelen, "%s", guess);
+    if (label && labellen && !label[0]) {
+        if (guess && (strcmp(guess, "vfat") == 0 || strcmp(guess, "exfat") == 0)) {
+            if (memcmp(head + 0x52, "FAT32   ", 8) == 0)
+                copy_text(label, labellen, head + 0x47, 11);
+            else
+                copy_text(label, labellen, head + 0x2b, 11);
+        } else if (guess && strcmp(guess, "xfs") == 0)
+            copy_text(label, labellen, head + 108, 12);
+    }
+    close(fd);
+    return type && type[0] ? 0 : -1;
 }

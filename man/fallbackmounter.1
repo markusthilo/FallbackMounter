@@ -1,4 +1,4 @@
-.TH FALLBACKMOUNTER 1 "December 2026" "FallbackMounter 0.1.0" "User Commands"
+.TH FALLBACKMOUNTER 1 "December 2026" "FallbackMounter 0.2.0-alpha" "User Commands"
 .nf
  _____     _ _ _           _   _____             _
 |   __|___| | | |_ ___ ___| |_|     |___ _ _ ___| |_ ___ ___
@@ -6,426 +6,206 @@
 |__|  |__,|_|_|___|__,|___|_,_|_|_|_|___|___|_|_|_| |___|_|
 .fi
 .SH NAME
-fallbackmounter \- mount raw and forensic disk images read-only
+fallbackmounter \- mount and export disk images read-only
 .SH SYNOPSIS
 .B fallbackmounter
 .br
 .B fallbackmounter mount
-[\fIoptions\fR] [\fB\-\-passphrase\fR \fItext\fR] [\fB\-\-pass\-list\fR \fIfile\fR] \fIimage\fR [\fIdirectory\fR]
+[\fIoptions\fR] \fIimage\fR [\fIdirectory\fR]
 .br
 .B fallbackmounter mount
 .B \-m
 [\fIoptions\fR] \fIimage\fR \fIimage\fR ... [\fIdirectory\fR]
 .br
+.B fallbackmounter export
+[\fIoptions\fR] \fIimage\fR ... \fItarget\fR
+.br
 .B fallbackmounter umount
 [\fB\-\-lazy\fR] \fIdirectory\fR|\fIimage\fR
 .br
 .B fallbackmounter probe
-[\fB\-j\fR] [\fB\-\-passphrase\fR \fItext\fR] [\fB\-\-pass\-list\fR \fIfile\fR] \fIimage\fR
-.br
-.B fallbackmounter export
-[\fIoptions\fR] [\fB\-\-passphrase\fR \fItext\fR] [\fB\-\-pass\-list\fR \fIfile\fR] \fIimage\fR \fItarget\fR
+[\fB\-j\fR] [\fB\-\-passphrase\fR \fItext\fR] [\fB\-\-pass\-list\fR \fIfile\fR] \fIimage\fR ...
 .br
 .B fallbackmounter sessions
 .br
 .B fallbackmounter doctor
 .br
-.B fallbackmounter \-\-self-test
+.B fallbackmounter \-\-self\-test
+.br
+.B fallbackmounter \-V
 .SH DESCRIPTION
 .B fallbackmounter
-mounts each volume of a disk image on its own mount point.
-With no
+opens a disk image or live disk read-only and serves each volume on its own
+path. Filesystem contents, BitLocker, LUKS, LVM, RAID, and LDM are read by
+the program.
+.PP
+With no arguments on a terminal, an interactive session starts.
+.B mount ,
+.B export ,
+and
+.B umount
+need root.
+.SH COMMANDS
+.TP
+.B mount
+Mount volumes from one image, or from several images with
+.BR \-m .
+.TP
+.B export
+Copy every readable volume into
+.IR target .
+Nothing stays mounted.
+.TP
+.B umount
+Remove the session. The argument may be the destination directory, one
+volume mount, or the image path.
+.TP
+.B probe
+Print the assumed partition table, filesystem, and container detail.
+.B \-j
+and
+.B \-\-json
+write JSON. A BitLocker user password is written as a
+.B $bitlocker$
+line.
+.TP
+.B sessions
+List active mounts.
+.TP
+.B doctor
+Report kernel interfaces and the in-tree readers.
+.TP
+.B \-\-self\-test
+Run the built-in checks.
+.TP
+.B \-V\fR, \fB\-\-version
+Print the version.
+.SH MOUNT
+Without
 .IR directory ,
-.B "fallbackmounter mount"
-.I image
-mounts every mountable partition under
+volumes are mounted under
 .IR /run/media :
 .PP
 .nf
-.I /run/media/<image-name>p1
-.I /run/media/<image-name>p2
+/run/media/<name>p1
+/run/media/<name>p2
+/run/media/<name>_info.txt
+/run/media/<name>_info.json
 .fi
 .PP
-.I image-name
-is the image file name without the EWF suffix.
-.B "fallbackmounter mount"
-.I image directory
-mounts every mountable partition as
-.IR directory/<image-name>p1 ,
-.IR directory/<image-name>p2 ,
-and so on.
+With
+.IR directory ,
+the same names are created under that directory.
+.I name
+is the file name without the suffix.
 .I directory
-is used when the last argument is an empty directory.
-.I directory
-and any missing parent directories are created if needed.
-Each of those paths is one mount.
-.B "fallbackmounter mount \-m"
-.I image image
-mounts several images as one session.
-Linux RAID, LVM, and Windows dynamic disks are found and rebuilt across
-every image in that session.
-The last argument is the target directory when it is an empty directory.
-.B umount
-removes every mount that belongs to that session.
-The program is started as the user who runs it. Mount, export, and
-unmount re-run through
-.B sudo
-when they are not already root. A password is requested only when
-.B sudo
-requires one.
+is used when the last argument is an empty directory. Missing parent
+directories are created.
 .PP
-.I p1s1
-is the oldest NTFS volume shadow copy on
-.IR p1 ,
-rebuilt from the copy-on-write store and served read-only.
-Later copies are
-.IR p1s2 ,
-.IR p1s3 ,
-and so on. A filesystem with no shadow copies has none of these directories.
-Linux RAID members are not mounted themselves. They are assembled read-only
-with
-.BR mdadm (8)
-and the array is served as
-.IR md0 ,
-then
-.IR md1 ,
-and so on. A missing mirror is started degraded.
-If
-.B mdadm
-cannot assemble the array, the members are reconstructed read-only,
-including RAID-5 and RAID-6 with a missing disk.
-.BR \-\-raid\-level ,
-.BR \-\-raid\-order ,
-.BR \-\-chunk ,
-.BR \-\-parity\-layout ,
-and
-.B \-\-missing\-member
-set the geometry when the superblock is damaged.
-A Windows dynamic disk is assembled read-only with
-.BR ldmtool (1)
-and each volume is served as
-.IR ldm0 ,
-then
-.IR ldm1 .
-The volume is forced read-only after assembly.
-A mirror that is missing a disk can be assembled.
-Storage Spaces pools are identified and not assembled.
-.B \-\-force
-is not used, because it rewrites superblocks.
-.PP
-Each device is identified from the outside inward. LUKS, BitLocker, a Linux RAID
-superblock (including metadata 0.9 and 1.0, which leave a filesystem visible at
-the start of the member), IMSM, DDF, and LVM are recognized before the filesystem
-they contain. Opening one layer repeats the same decision on the plaintext, the
-array, or each logical volume. A partition table inside that device is mapped
-read-only and walked the same way. Every physical volume of one volume group is
-attached before the group is activated, and a missing physical volume does not
-reject the group. The same pass then reads the filesystem. A filesystem is
-served only when the device is not one of these containers. Nesting such as
-RAID under LUKS under LVM, or a partition table under any of them, is followed
-up to eight layers. btrfs is read from its default subvolume, and each
-other subvolume is served as
-.IR p1v1 ,
-.IR p1v2 ,
-and so on.
-.PP
-The source is opened read-only. Partitions are mapped read-only with
-.BR dmsetup (8)
-on a read-only NBD device, so filesystem I/O does not pass through the FUSE
-file that serves
-.IR directory/MD5.raw .
-Every served filesystem is read by the program, read-only.
-Kernel filesystem modules, libext2fs, libntfs-3g, and apfs-fuse are not used.
-The readers follow the public on-disk layouts used by forensic tools.
-A journal is not replayed, and a damaged inode, directory entry, or extent
-is skipped so the rest of the volume stays readable.
-ext2, ext3, and ext4 read extents and classic block maps.
-NTFS reads a dirty volume without replaying
-.IR $LogFile ,
-and system files such as
-.I $MFT
-stay visible. FAT12, FAT16, FAT32, exFAT, and ISO 9660, including Joliet, are
-read by the program. XFS, F2FS, JFS, SquashFS, and Minix are read by the
-program as well. XFS reads short directories and extent files. F2FS reads
-inline files, inline directories, and direct block addresses. JFS reads a
-directory and a file extent stored in the inode. SquashFS reads a gzip image.
-Minix reads versions 2 and 3. btrfs is read by the program from the default subvolume
-of a single device, and each other subvolume is served beside it.
-ZFS is read by the program from a single leaf vdev, with
-compression off, empty, or lz4, and with legacy znodes and microzap
-directories. Each dataset is served as
-.IR p1 ,
-.IR p1v1 ,
-and so on. A file that uses system attributes is skipped. That reader was
-checked against a pool image built for it, and was not checked against a pool
-created by OpenZFS. APFS reads every unencrypted volume in the container.
-.I hfsplus ,
-.I udf ,
-.I nilfs2 ,
-.I reiserfs ,
-.I ufs ,
-and ReFS are identified and not served.
-A volume that cannot be read is recorded
-in
-.I info.txt
-and on standard output; the command fails only when
-.I directory/MD5.raw
-cannot be published.
-When the first sector of an NTFS, FAT32, or exFAT volume is not a boot sector
-and the backup boot sector is intact, a read-only device-mapper view presents
-that backup as sector 0. The image is not modified. No write-overlay cache
-file is created.
-.B blkid
-is invoked with
+Mount first rebuilds LVM and RAID, assembles LDM, and decrypts LUKS and
+BitLocker. A BitLocker volume with a clear key opens without a password.
+Then every mountable partition is mounted, unless
 .B \-p
-and
-.B \-c /dev/null
-so identification does not use the blkid cache.
+selected a subset.
 .PP
-The source may be an EWF disk image, a raw or split image, a virtual disk,
-an archive, or a live block device. A live disk is opened read-only, and
-the kernel read-only flag is set before any bytes are read. The source is
-never opened for writing. Several sources given with
-.B \-m
-are one session, so Linux RAID, LVM, and
-Windows dynamic disks are assembled across every source that was given.
-If the partition table is missing, the GPT backup header is tried and the
-whole source is scanned for lost volumes.
-An archive or virtual disk found inside an exported volume is still opened.
-When that happens,
-gzip is decompressed by the program.
-bzip2, xz, zstd and lz4 are decompressed with those programs.
-zip, tar, rar and 7z are extracted with
-.B bsdtar
-(Debian:
-.BR libarchive-tools ,
-Arch:
-.BR libarchive ),
-or with
-.B 7z
-or
-.B unrar
-when
-.B bsdtar
-cannot open them.
-A disk image inside the archive is the image that is opened.
-An archive of ordinary files is published as
-.B p1
-and
-.B raw
-is the archive itself.
-A Xen XVA archive is joined into one raw disk.
-.B \-\-passphrase
-and
-.B \-\-pass-list
-are tried on an encrypted archive.
-The filesystems named above are read in
-userspace. Each volume is then mounted on its own path. LUKS, BitLocker, LVM,
-RAID, and Windows dynamic disks are opened whenever they are found.
-.PP
-.I <image-name>_info.txt
-and
-.I <image-name>_info.json
-describe each mounted image.
-.I image-name
-is the image file name without the suffix.
-Each partition is a separate mount.
-Each pair records that image: its format, size, partition table,
-and each volume's type, detected content, and detail.
-.I <image-name>_info.json
-is that description in JSON.
-Both files also list the mount options, which of that image's volumes were mounted,
-and the EWF header metadata: case number, evidence number, examiner, description,
-notes, model, serial number, acquisition software and operating system, acquisition
-and system dates, source and subject rows, sector and chunk sizes, and the MD5.
-A volume assembled from more than one image is listed in every image's pair.
-They exist only while the image is mounted.
-.B export
-writes the same two files into
-.IR TARGETDIR .
-.B umount
-removes every volume mount that belongs to that session.
-.PP
-.B probe \-j
-writes the image description, without the mount result, as JSON on standard output.
-A BitLocker volume is reported as having a clear key when that protector is present,
-and as using a TPM when a TPM protector is present.
-A user-password protector is written as one
-.B $bitlocker$
-line per version, with nothing in front of it.
-Those lines are repeated under a
-.B passwords:
-heading.
-The text interface can save that list on its own.
-A TPM protector and a recovery password have no such line.
-LUKS1 includes its keyslot count. The keyslot material is not copied into the probe.
-.PP
-With no arguments on a terminal, an arrow-key session browses for an image,
-shows the partition table, mounts the selection, or exports a copy.
-An image chosen for probing, mounting, or export is the source
-offered on the other screens. A path is a text field first,
-and
-.B [ Browse ]
-opens the arrow-key directory list. Buttons are written as
-.B [ Quit ] ,
-with the label in reverse video while selected. Up, down, Tab and Shift+Tab
-move between fields and buttons. On a path, Tab completes the typed name
-and moves on only when no further completion remains.
-A mouse click selects a control and a second click confirms it.
-The wheel moves the selection. A yes/no row toggles on the first click.
-The same keys work over SSH and telnet when the terminal reports no mouse.
-After a probe, and from the mount screen, it offers to save that
-description as text, as JSON, or as the password-hash list.
-The suggested files are
-.IR info.txt ,
-.IR info.json ,
-and
-.I hash.txt
-in the current directory. The path and the file name can be changed.
-Saving asks before replacing a file that is already there.
-Mounting and export require root. Saving the description does not.
-.PP
-Export carving writes files whose start, and where the signature has one, end,
-match the PRONOM binary signature file. Each carved file is named
-.IR NNNNNN_OFFSET.EXT .
-Signatures shorter than 6 bytes are used only when they have an end pattern
-of at least 2 bytes, or for a ZIP local header, which is cut at the first
-end-of-central-directory record. The search stops at the first footer and
-continues after that file. On a filesystem volume, header signatures are
-tested every 512 bytes, measured from the start of that volume. Bytes outside
-a recognized volume are tested one by one. The signature file is
-.I share/pronom-binary-signature.xml
-(Open Government Licence v3.0) or the path in
-.B FALLBACKMOUNTER_PRONOM
-or
-.BR \-\-signatures .
-On a terminal, one line on standard output is replaced in place with the
-percentage complete, the elapsed time, the estimated time remaining, how many
-files have been found, and a rotating mark. The estimate is taken from the
-bytes already read. That line is updated once a second.
-.PP
-.B export
-copies every readable volume into
+Other names use the same
+.I name
+prefix:
+.TP
+.I p1s1
+oldest NTFS shadow copy on
+.IR p1 ;
+later copies are
+.IR p1s2 ,
+.I p1s3
+.TP
+.I md0
+Linux RAID array
+.TP
+.I ldm0
+Windows dynamic disk volume
+.TP
+.I p1v1
+extra APFS volume, btrfs subvolume, or ZFS dataset
+.TP
+.I o1
+offset range that does not start on a partition
+.SH EXPORT
 .I target
-and does not leave a mount behind. The directory names start with the MD5
-stored in the EWF metadata. Partition 1 is written to
-.IR target/MD5_content_p1 ,
-partition 2 to
-.IR target/MD5_content_p2 ,
-and an NTFS shadow copy, which holds the older versions of those files, to
-.IR target/MD5_content_p1s1 ,
-and so on for
-.IR MD5_md0
+is created if needed and must be empty.
+.PP
+.nf
+target/MD5_content_p1
+target/MD5_meta_p1
+target/MD5_info.txt
+target/MD5_info.json
+.fi
+.PP
+The MD5 comes from the EWF metadata. A volume that spans images uses
+.IR span .
+Shadow copies are
+.IR MD5_content_p1s1 .
+Carving is on by default and writes
+.I MD5_content_carved
 and
-.IR MD5_ldm0 .
-A volume assembled from more than one image uses
-.I span
-instead of that MD5. The same names under
-.I MD5_meta_
-repeat that tree. A directory stays a directory. A file, link, or special
-file of the same name contains JSON instead of the original bytes. The JSON
-records the path in the original filesystem, the type
-.RB ( file ,
-.BR link ,
-and the other kinds), mode, permissions, owner, size, link count, inode,
-device id, block count, timestamps, a link target, and the filesystem fields
-the reader could see. A regular file and a symbolic link also include MD5 and
-SHA1 of their contents. Files larger than 1 GiB are still copied and both
-hashes are null.
-.B \-\-maxhashsize
-changes that limit. The JSON keeps the original mode, owner, and timestamps.
-The files and directories under
-.I content-
-and
-.I meta-
-are owned by the user who started the program. That user can enter every
-directory, read and write the files, and remove the tree. No file is
-executable. Access and modification times are copied from the source.
-Linux cannot restore the original status-change time.
-An archive or a virtual disk found while copying is opened as well.
-The archive file stays in place. What is inside it is written in a new
-directory beside that file, named
-.I archivename.content
-(for example
-.IR compressed.zip.content ).
-If that directory already exists the name gains a number, so the next one is
-.IR archivename.content1 ,
-then
-.IR archivename.content2 .
-A zip, tar, rar, 7z, gzip, bzip2, xz, zstd, or lz4 member is extracted there,
-and archives inside it are opened the same way.
-A virtual disk, an ISO image, or a raw image with a disk signature is
-analyzed with the same export used for the source, including its partitions,
-metadata, and carved files.
-.B \-\-depth
-sets how many levels of archives and disks are opened.
-The default is 16.
-.B \-\-depth\ 0
-leaves those files unopened.
-Export uses one thread per processor for this work, leaving one core free
-when the machine has more than two, and never more than 32.
-.B \-\-jobs
-sets that number instead.
-The same limit is given to
-.B xz
-and to
-.B 7z
-when a 7z archive is unpacked.
-.B pigz
-or
-.B lbzip2
-is used for gzip and bzip2 when that program is installed.
-A second hard link is created as a hard link and reuses the first name's
-hashes. Files that cannot be copied are recorded in the JSON and the rest are
-still written. By default, export also carves the whole image into
-.IR target/MD5_content_carved ,
-each partition or shadow copy into
-.IR target/MD5_content_p1_carved
-and the matching names, and each unknown container file into a
-.I .carved
-directory beside that file. The matching
-.I meta
-directories hold JSON. That JSON records the file name, the byte size, the
-.B offset
-in the image, the
-.BR length ,
-how the end was chosen, the PRONOM identifier, the format name, and the
-signature-file version. MD5 and SHA1 follow
-.BR \-\-maxhashsize .
-.B \-\-no-carving
-copies the files and skips carving.
-.B \-\-carving-only
-carves and skips the filesystem copy.
-The target is created if needed and must be empty.
-.B export
-accepts the same options as
-.BR mount ,
-including
-.B \-\-passphrase
-and
-.BR \-\-pass-list .
+.IR MD5_content_p1_carved .
+An archive or virtual disk found in a copied volume is opened beside that
+file as
+.IR name.content .
 .SH OPTIONS
 .TP
 .B \-m\fR, \fB\-\-multi\fR
-Mount several images as one session. RAID members and LVM physical volumes
-are collected from every image and rebuilt together. The last argument is
-the target directory when it is an empty directory.
+Mount several images as one session. RAID, LVM, and LDM span every image.
 .TP
-.B \-\-scan\-lost
-Scan the whole source for lost volumes. This is the default.
+.B \-p \fIPART\fB,\fITYPE\fR, \-\-part \fIPART\fB,\fITYPE\fR
+Mount only this partition or range, as
+.IR TYPE .
+Repeatable.
+.B p1
+is partition 1.
+On
+.BR \-m ,
+.B i1p1
+is partition 1 of the first image.
+.I PART
+may also be a byte offset
+.RB ( 2048 ),
+hex
+.RB ( 0x800 ),
+block
+.RB ( b20 ),
+or
+.IR OFFSET:LENGTH
+.RB ( 1M:32M ).
+.B auto
+detects the type.
+.B fat32
+is
+.BR vfat .
+.TP
+.B \-\-key\-file \fIFILE\fR
+LUKS key file or BitLocker startup key. Repeatable.
+.TP
+.B \-\-passphrase \fITEXT\fR
+Password for LUKS, BitLocker, or an encrypted archive. Repeatable.
+A 48-digit BitLocker value is tried as a recovery password and as a user
+password.
+.TP
+.B \-\-pass\-list \fIFILE\fR
+One password per line. Blank lines are skipped.
 .TP
 .B \-\-scan\-step \fIBYTES\fR
-Lost-volume scan step. The default is 512.
+Lost-volume scan step. Default 512.
 .TP
 .B \-\-raid\-level \fIN\fR
-Reconstruct RAID 0, 1, 4, 5, 6, or 10.
+RAID 0, 1, 4, 5, 6, or 10, when the superblock is damaged.
 .TP
 .B \-\-raid\-order \fILIST\fR
 Member order, for example
 .IR p1,p2,missing,p3 .
 .TP
 .B \-\-chunk \fIBYTES\fR
-RAID chunk size in bytes, or with a K, M, or G suffix.
+RAID chunk size.
 .TP
 .B \-\-parity\-layout \fINAME\fR
 .IR left\-asymmetric ,
@@ -435,7 +215,7 @@ or
 .IR right\-symmetric .
 .TP
 .B \-\-missing\-member \fIN\fR
-RAID slot that is absent. Slot numbers start at 0.
+Absent RAID slot, counted from 0.
 .TP
 .B \-\-apfs\-volume \fINAME\fR
 Open this APFS volume.
@@ -446,268 +226,63 @@ Open this btrfs subvolume.
 .B \-\-zfs\-dataset \fINAME\fR
 Open this ZFS dataset.
 .TP
-.B \-p \fIPART\fB,\fITYPE\fR, \-\-part \fIPART\fB,\fITYPE\fR
-Mount only this partition or offset, as
-.IR TYPE .
-May be repeated.
-.B p1
-is the first partition in the partition table, and
-.B p2
-is the second.
-On
-.BR \-m ,
-.B i1p1
-is partition 1 of the first image, and
-.B i2p1
-is partition 1 of the second image.
-A plain integer is a byte offset.
-.B 0x
-is hexadecimal.
-.B b20
-is block 20, and a block is 512 bytes.
-.B fat32
-is
-.BR vfat .
-.B auto
-detects the filesystem type.
-Cannot be combined with
-.BR \-t
-or
-.BR \-o .
-Without
-.BR \-p ,
-every mountable partition is mounted.
-.TP
-.B \-t \fITYPE\fR, \-\-type \fITYPE\fR
-Mount with this type instead of the detected one. Names such as
-.IR ext4 ,
-.IR ntfs ,
-.IR luks ,
-.IR bitlocker ,
-.IR lvm ,
-and
-.I raid
-are accepted.
-.B \-t
-after
-.B \-o
-sets the type of that offset. A type given before any offset, or with no
-offset, applies to every volume that does not have its own type.
-.TP
-.B \-o \fIOFFSET\fR, \-\-offset \fIOFFSET\fR
-Mount the bytes starting at
-.I OFFSET
-instead of walking the partition table. The form is
-.IR OFFSET ,
-.IR OFFSET:LENGTH ,
-or
-.IR OFFSET+LENGTH .
-A bare offset uses the partition that starts there, or the bytes up to the
-next partition or the end of the image. A plain integer is a byte offset.
-.B 0x
-is hexadecimal.
-.B b4
-and
-.B B4
-are block 4, and a block is 512 bytes.
-.B p1
-is the start of detected partition 1, and
-.B p2
-is partition 2, using the same numbers
-.B probe
-prints. Suffixes
-.BR K ,
-.BR M ,
-.BR G ,
-and
-.B T
-are powers of 1024.
-.B s
-means 512-byte sectors. May be repeated. Each range is mounted as
-.I pN
-when it starts on a detected partition, otherwise as
-.IR o1 ,
-.IR o2 ,
-and so on. RAID members found this way are still assembled read-only.
-.TP
-.B \-\-key-file \fIFILE\fR
-Tried for each LUKS volume. Repeat it when the volumes use different key
-files. Each file is tried, in the order given, before any passphrase. A
-volume that none of them opens still asks for that volume's own passphrase.
-The image itself is opened read-only.
-.TP
-.B \-\-passphrase \fITEXT\fR
-Tried for each LUKS volume, each BitLocker volume, and an encrypted archive.
-Repeat it when the passwords differ. A volume or archive that none of the
-given passwords opens asks on the terminal, up to three times. An empty
-answer leaves it closed. A password that opened one volume is tried on the
-next volume before asking. A BitLocker value of 48 digits, with or without
-dashes, is tried as a recovery password and as a user password.
-.TP
-.B \-\-pass-list \fIFILE\fR
-Read passwords from
-.IR FILE ,
-one per line, and try each of them on every LUKS volume, every BitLocker
-volume, and an encrypted archive. A blank line is skipped. The lines are
-tried together with each
-.BR \-\-passphrase ,
-in the order given on the command line. At most 256 passwords are accepted,
-and each password may be at most 511 bytes.
-.TP
 .B \-\-maxhashsize \fISIZE\fR
-Export only. Hash a regular file or a symbolic link when its size is at most
+Export only. Hash files up to
 .IR SIZE .
-The default is 1 GiB. A plain number is a byte count, so
+Default 1 GiB.
 .B 0
 hashes nothing.
-.BR M ,
-.BR MB ,
-and
-.B MiB
-are mebibytes.
-.BR G ,
-.BR GB ,
-and
-.B GiB
-are gibibytes. A file above the limit is still copied, and its JSON has null
-.B md5
-and
-.B sha1
-fields.
 .TP
 .B \-\-depth \fIN\fR
-Export only. Open archives and virtual disks found in the copied tree, and
-open archives inside those results, up to
-.I N
-levels. The default is 16.
+Export only. Nested archives and disks. Default 16.
 .B 0
-does not open them. The directory beside an archive is named
-.I archivename.content
-or
-.I archivename.content1
-when that name is already used.
+leaves them unopened.
 .TP
 .B \-\-jobs \fIN\fR
-Export only. Use
-.I N
-threads to open archives and virtual disks found in the copy.
-Without this option the program uses one thread per processor, leaves one
-core free when more than two are present, and does not start more than 32.
-.I N
-is from 1 to 256.
+Export only. Worker threads.
 .TP
 .B \-\-no\-carving
-Export only. Copy the volumes, including NTFS shadow copies, and do not carve.
+Export only. Copy files and skip carving.
 .TP
 .B \-\-carving\-only
-Export only. Carve the image, each partition, and unknown container files,
-and do not copy the filesystem trees.
+Export only. Carve and skip the filesystem copy.
 .TP
 .B \-\-signatures \fIFILE\fR
-Export only. Use this PRONOM signature file instead of the installed copy.
+Export only. PRONOM signature file.
 .TP
 .B \-\-lazy
-On unmount, detach busy filesystems with
+Unmount busy filesystems with
 .BR umount\ \-l .
+.SH SOURCES
+EWF, raw and split images, virtual disks, AFF, archives, compressed images,
+and live block devices. A live disk is opened read-only and the kernel
+read-only flag is set.
+.SH READERS
+ext2, ext3, ext4, NTFS, APFS, FAT, exFAT, ISO 9660, XFS, F2FS, JFS,
+SquashFS, Minix, btrfs, ZFS, HFS, HFS+, HFSX, UDF, UFS, ReiserFS, and
+NILFS2. ReFS is identified and left unmounted.
 .SH FILES
 .TP
 .I /run/fallbackmounter/
-Session state for active mounts. Removed by
+Session state. Removed by
 .BR umount .
 .TP
 .I /usr/share/fallbackmounter/pronom-binary-signature.xml
-PRONOM binary signature file used by
+PRONOM signatures used by
 .BR export .
-.I /usr/local/share/fallbackmounter/pronom-binary-signature.xml
-is used when the program was installed with
-.B make install .
-The same directory holds
-.IR PRONOM-NOTICE ,
-.IR LICENSE ,
-and
-.IR DISCLAIMER .
-.B ./make-bin.sh \-\-pronom
-downloads a new copy of the signature file before it is installed.
+.B FALLBACKMOUNTER_PRONOM
+or
+.B \-\-signatures
+selects another copy.
 .SH DEPENDENCIES
-The binary links libfuse 3 and zlib, and libzstd when that library was present at compile time.
-.B ./make-bin.sh \-\-deps
-installs those libraries and the packaged external programs on Arch, Debian,
-Ubuntu, Fedora, openSUSE, and Alpine.
-.B ./make-bin.sh \-\-deb
-builds a
-.I .deb
-whose dependencies are
-.IR fuse3 ,
-.IR libfuse3-4 ,
-.IR zlib1g ,
-.IR libzstd1 ,
-.IR dmsetup ,
-.IR util-linux ,
-.IR kmod ,
-.IR sudo ,
-.IR qemu-utils ,
-.IR cryptsetup ,
-.IR lvm2 ,
-.IR mdadm ,
-.IR ldmtool ,
-.IR dislocker ,
-.IR afflib-tools ,
-.IR libarchive-tools ,
-.IR bzip2 ,
-.IR xz-utils ,
-.IR zstd ,
-and
-.IR lz4 .
-It recommends
-.B 7zip
-(on Debian 12 and Ubuntu 22.04,
-.B p7zip-full
-also satisfies that recommendation)
-and suggests
-.BR unrar ,
-.BR pigz ,
-.BR lbzip2 ,
-.BR pbzip2 ,
-and
-.BR unzip .
-The Arch package
-.I packaging/arch/PKGBUILD
-depends on the same programs under their Arch names
-.RI ( qemu-img ,
-.IR libldm ,
-.IR libarchive ,
-.IR kmod ,
-.IR sudo ,
-.IR bzip2 ,
-.IR xz ,
-.IR zstd ,
-.IR lz4 ,
-and so on).
-On Arch,
-.B dislocker
-and
-.B afflib
-are optional, because those packages are installed when the repository that
-carries them is enabled.
-.B 7zip
-and
-.B unrar
-are optional on Arch and are in the official repositories.
-APFS is read by the program.
+Compile with gcc and make. The binary carries the readers, crypto, and
+compression. Runtime needs the Linux kernel interfaces FUSE, NBD,
+device-mapper, and bind mounts.
 .SH LICENSE
 The program is free software under the GNU General Public License, version 2
-or later. The file
+or later.
 .I pronom-binary-signature.xml
-is not covered by that license. It is public sector information from The
-National Archives (UK), kept unmodified and licensed under the Open Government
-Licence v3.0.
+is public sector information from The National Archives (UK), licensed under
+the Open Government Licence v3.0.
 .SH SEE ALSO
-.BR mount (8),
-.BR losetup (8),
-.BR dmsetup (8),
-.BR mdadm (8),
-.BR ldmtool (1),
-.BR qemu-nbd (8),
-.BR cryptsetup (8),
-.BR lvm (8),
-.BR dislocker (1)
+.BR mount (8)

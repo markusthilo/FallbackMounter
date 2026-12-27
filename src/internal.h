@@ -32,6 +32,7 @@ void fm_image_stem(const char *path, char *out, size_t outlen);
 
 typedef int (*fm_read_fn)(void *ctx, void *buf, size_t n, uint64_t off);
 
+int fm_identify_path(const char *path, char *type, size_t typelen, char *label, size_t labellen);
 int fm_part_scan(fm_read_fn rd, void *ctx, uint64_t size, fm_part_table *out);
 int fm_part_scan_opt(fm_read_fn rd, void *ctx, uint64_t size, fm_part_table *out, uint64_t scan_step);
 
@@ -65,12 +66,87 @@ int fm_unwrap(const char *source, const char *workdir, const fm_mount_opts *opt,
 
 int fm_nbd_connect(const char *image, const char *qemu_format, char *dev, size_t devlen,
                    pid_t *pid_out, char *err, size_t errlen);
+void *fm_vdisk_open(const char *path, const char *format, uint64_t *size_out, char *err, size_t errlen);
+int fm_vdisk_pread(void *ctx, void *buf, size_t n, uint64_t off);
+void fm_vdisk_close(void *ctx);
+typedef struct fm_aff fm_aff;
+fm_aff *fm_aff_open(const char *path, uint64_t *size_out, char *err, size_t errlen);
+int fm_aff_pread(fm_aff *a, void *buf, size_t n, uint64_t off);
+void fm_aff_close(fm_aff *a);
+typedef struct fm_luks fm_luks;
+fm_luks *fm_luks_open(const char *path, const char *secret, const char *key_file, char *err, size_t errlen);
+int fm_luks_pread(fm_luks *lk, void *buf, size_t n, uint64_t off);
+uint64_t fm_luks_size(const fm_luks *lk);
+void fm_luks_close(fm_luks *lk);
+int fm_nbd_serve_luks(const char *device, const char *secret, const char *key_file, const char *logfile,
+                      char *dev, size_t devlen, pid_t *pid_out, char *err, size_t errlen);
+typedef struct fm_lvm fm_lvm;
+fm_lvm *fm_lvm_open(const char **devs, int ndevs, char *err, size_t errlen);
+int fm_lvm_count(const fm_lvm *lv);
+const char *fm_lvm_name(const fm_lvm *lv, int index);
+uint64_t fm_lvm_size(const fm_lvm *lv, int index);
+int fm_lvm_pread(fm_lvm *lv, int index, void *buf, size_t n, uint64_t off);
+void fm_lvm_close(fm_lvm *lv);
+int fm_nbd_serve_lvm(const char **devs, int ndevs, int index, const char *logfile, char *dev, size_t devlen,
+                     pid_t *pid_out, char *err, size_t errlen);
+typedef struct fm_ldm fm_ldm;
+fm_ldm *fm_ldm_open(const char *path, char *err, size_t errlen);
+int fm_ldm_count(const fm_ldm *ld);
+const char *fm_ldm_name(const fm_ldm *ld, int index);
+uint64_t fm_ldm_size(const fm_ldm *ld, int index);
+int fm_ldm_pread(fm_ldm *ld, int index, void *buf, size_t n, uint64_t off);
+void fm_ldm_close(fm_ldm *ld);
+int fm_nbd_serve_ldm(const char *device, int index, const char *logfile, char *dev, size_t devlen, pid_t *pid_out,
+                     char *err, size_t errlen);
+int fm_decompress_file(const char *format, const char *src, const char *dest, char *err, size_t errlen);
+int fm_extract_archive(const char *format, const char *src, const char *dest, const char *pass, char *err,
+                       size_t errlen);
+int fm_mknod_blk(const char *path, unsigned maj, unsigned min);
+int fm_ensure_dir(const char *path);
+int fm_load_kernel_module(const char *name);
+int fm_ensure_nbd_nodes(void);
+int fm_ensure_dm_control(void);
+int fm_ensure_fuse(void);
+int fm_bind_mount(const char *src, const char *dst, char *err, size_t errlen);
+int fm_umount_sys(const char *path, int lazy, char *err, size_t errlen);
+int fm_dm_ioctl_create(const char *name, const char *table, char *dev, size_t devlen, char *err, size_t errlen);
+int fm_dm_ioctl_remove(const char *name);
+int fm_dm_ioctl_exists(const char *name);
+typedef struct fm_sha256_ctx {
+    uint32_t h[8];
+    uint8_t block[64];
+    size_t n;
+    uint64_t bits;
+} fm_sha256_ctx;
+void fm_sha256_init(fm_sha256_ctx *s);
+void fm_sha256_update(fm_sha256_ctx *s, const void *data, size_t n);
+void fm_sha256(const void *data, size_t n, uint8_t out[32]);
+void fm_hmac_sha256(const uint8_t *key, size_t keylen, const uint8_t *data, size_t n, uint8_t out[32]);
+int fm_pbkdf2_sha256(const uint8_t *pass, size_t passlen, const uint8_t *salt, size_t saltlen, unsigned iter,
+                     uint8_t *out, size_t outlen);
+int fm_pbkdf2_sha1(const uint8_t *pass, size_t passlen, const uint8_t *salt, size_t saltlen, unsigned iter,
+                   uint8_t *out, size_t outlen);
+int fm_aes_ecb(const uint8_t *key, unsigned key_len, const uint8_t in[16], uint8_t out[16], int enc);
+int fm_aes_cbc(const uint8_t *key, unsigned key_len, const uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t n,
+               int enc);
+int fm_aes_xts(const uint8_t *key, unsigned key_len, const uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t n,
+               int enc);
 int fm_nbd_serve(const char *backend, const char *format, const char *logfile, char *dev, size_t devlen,
                  pid_t *pid_out, char *err, size_t errlen);
 int fm_nbd_serve_vss(const char *device, int store, const char *logfile, char *dev, size_t devlen,
                      pid_t *pid_out, char *err, size_t errlen);
 int fm_nbd_serve_raid(const char *specfile, const char *logfile, char *dev, size_t devlen, pid_t *pid_out,
                       char *err, size_t errlen);
+
+typedef struct fm_bde fm_bde;
+int fm_bde_open(const char *path, const char *secret, const char *key_file, fm_bde **out, char *err,
+                size_t errlen);
+int fm_bde_pread(fm_bde *bde, void *buf, size_t n, uint64_t off);
+uint64_t fm_bde_size(const fm_bde *bde);
+void fm_bde_close(fm_bde *bde);
+int fm_bde_make_clear_test(const char *path, const char *password, char *err, size_t errlen);
+int fm_nbd_serve_bde(const char *device, const char *secret, const char *key_file, const char *logfile,
+                     char *dev, size_t devlen, pid_t *pid_out, char *err, size_t errlen);
 
 #define FM_RAID_MAX 32
 typedef struct fm_raid_geo {
@@ -126,6 +202,7 @@ typedef struct fm_hash {
 void fm_hash_init(fm_hash *h);
 void fm_hash_update(fm_hash *h, const void *data, size_t n);
 void fm_hash_hex(const fm_hash *h, char md5[33], char sha1[41]);
+void fm_sha1(const void *data, size_t n, uint8_t out[20]);
 
 int fm_loop_attach(const char *file, uint64_t offset, uint64_t sizelimit, int sector_size,
                    char *dev, size_t devlen, char *err, size_t errlen);

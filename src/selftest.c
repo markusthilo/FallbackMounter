@@ -1053,34 +1053,37 @@ static int test_parse_region(void)
     {
         char type[32];
         int image = 0;
-        if (fm_parse_part("p1,ntfs", &off, &part, &image, type, sizeof type) != 0 || part != 1 || off != 0 ||
-            image != 0 || strcmp(type, "ntfs") != 0)
+        if (fm_parse_part("p1,ntfs", &off, &len, &part, &image, type, sizeof type) != 0 || part != 1 || off != 0 ||
+            len != 0 || image != 0 || strcmp(type, "ntfs") != 0)
             fail(&errors, "p1,ntfs was not parsed");
-        if (fm_parse_part("2048,fat32", &off, &part, &image, type, sizeof type) != 0 || off != 2048 || part != 0 ||
-            strcmp(type, "fat32") != 0)
+        if (fm_parse_part("2048,fat32", &off, &len, &part, &image, type, sizeof type) != 0 || off != 2048 || part != 0 ||
+            len != 0 || strcmp(type, "fat32") != 0)
             fail(&errors, "2048,fat32 was not parsed");
-        if (fm_parse_part("0x100,vfat", &off, &part, &image, type, sizeof type) != 0 || off != 0x100 || part != 0)
+        if (fm_parse_part("0x100,vfat", &off, &len, &part, &image, type, sizeof type) != 0 || off != 0x100 || part != 0)
             fail(&errors, "a hex -p offset was not parsed");
-        if (fm_parse_part("b20,ext4", &off, &part, &image, type, sizeof type) != 0 || off != 20ull * 512ull || part != 0)
+        if (fm_parse_part("b20,ext4", &off, &len, &part, &image, type, sizeof type) != 0 || off != 20ull * 512ull ||
+            part != 0)
             fail(&errors, "b20 was not block 20");
-        if (fm_parse_part("p2, ntfs", &off, &part, &image, type, sizeof type) != 0 || part != 2 ||
+        if (fm_parse_part("p2, ntfs", &off, &len, &part, &image, type, sizeof type) != 0 || part != 2 ||
             strcmp(type, "ntfs") != 0)
             fail(&errors, "spaces around -p TYPE were not accepted");
-        if (fm_parse_part("p1,auto", &off, &part, &image, type, sizeof type) != 0 || part != 1 ||
+        if (fm_parse_part("p1,auto", &off, &len, &part, &image, type, sizeof type) != 0 || part != 1 ||
             strcmp(type, "auto") != 0)
             fail(&errors, "p1,auto was not parsed");
-        if (fm_parse_part("i1p1,fat32", &off, &part, &image, type, sizeof type) != 0 || image != 1 || part != 1 ||
+        if (fm_parse_part("i1p1,fat32", &off, &len, &part, &image, type, sizeof type) != 0 || image != 1 || part != 1 ||
             strcmp(type, "fat32") != 0)
             fail(&errors, "i1p1,fat32 was not parsed");
-        if (fm_parse_part("i2p1,ntfs", &off, &part, &image, type, sizeof type) != 0 || image != 2 || part != 1 ||
+        if (fm_parse_part("i2p1,ntfs", &off, &len, &part, &image, type, sizeof type) != 0 || image != 2 || part != 1 ||
             strcmp(type, "ntfs") != 0)
             fail(&errors, "i2p1,ntfs was not parsed");
-        if (fm_parse_part("p1", &off, &part, &image, type, sizeof type) == 0 ||
-            fm_parse_part("p1,", &off, &part, &image, type, sizeof type) == 0 ||
-            fm_parse_part(",ntfs", &off, &part, &image, type, sizeof type) == 0 ||
-            fm_parse_part("1M:32M,ext4", &off, &part, &image, type, sizeof type) == 0 ||
-            fm_parse_part("p0,ntfs", &off, &part, &image, type, sizeof type) == 0 ||
-            fm_parse_part("i0p1,ntfs", &off, &part, &image, type, sizeof type) == 0)
+        if (fm_parse_part("1M:32M,ext4", &off, &len, &part, &image, type, sizeof type) != 0 ||
+            off != 1024ull * 1024ull || len != 32ull * 1024ull * 1024ull || strcmp(type, "ext4") != 0)
+            fail(&errors, "1M:32M,ext4 was not parsed");
+        if (fm_parse_part("p1", &off, &len, &part, &image, type, sizeof type) == 0 ||
+            fm_parse_part("p1,", &off, &len, &part, &image, type, sizeof type) == 0 ||
+            fm_parse_part(",ntfs", &off, &len, &part, &image, type, sizeof type) == 0 ||
+            fm_parse_part("p0,ntfs", &off, &len, &part, &image, type, sizeof type) == 0 ||
+            fm_parse_part("i0p1,ntfs", &off, &len, &part, &image, type, sizeof type) == 0)
             fail(&errors, "a bad -p value was accepted");
     }
     return errors;
@@ -1531,6 +1534,68 @@ static int test_bitlocker_protectors(void)
     return errors;
 }
 
+static int test_bitlocker_clear_key(void)
+{
+    char image[] = "/tmp/fm-bde-XXXXXX";
+    char locked[] = "/tmp/fm-bde-pw-XXXXXX";
+    char err[FM_ERR_MAX];
+    fm_bde *bde = NULL;
+    uint8_t boot[512];
+    uint8_t mark[16];
+    int errors = 0;
+    int fd;
+
+    fd = mkstemp(image);
+    if (fd < 0)
+        return fail(&errors, "cannot create BitLocker clear-key test image");
+    close(fd);
+    if (fm_bde_make_clear_test(image, NULL, err, sizeof err) != 0) {
+        unlink(image);
+        return fail(&errors, "cannot write BitLocker clear-key test image");
+    }
+    if (fm_bde_open(image, NULL, NULL, &bde, err, sizeof err) != 0) {
+        unlink(image);
+        return fail(&errors, "BitLocker clear key did not open the volume");
+    }
+    if (fm_bde_pread(bde, boot, sizeof boot, 0) != (int)sizeof boot || memcmp(boot + 3, "NTFS    ", 8) != 0)
+        fail(&errors, "BitLocker clear key did not restore the volume header");
+    if (fm_bde_pread(bde, mark, sizeof mark, 0x30000) != (int)sizeof mark ||
+        memcmp(mark, "FM-BDE-CLEARKEY", 15) != 0)
+        fail(&errors, "BitLocker clear key did not decrypt the volume data");
+    fm_bde_close(bde);
+    unlink(image);
+
+    fd = mkstemp(locked);
+    if (fd < 0)
+        return fail(&errors, "cannot create BitLocker password test image");
+    close(fd);
+    if (fm_bde_make_clear_test(locked, "correct horse", err, sizeof err) != 0) {
+        unlink(locked);
+        return fail(&errors, "cannot write BitLocker password test image");
+    }
+    bde = NULL;
+    if (fm_bde_open(locked, NULL, NULL, &bde, err, sizeof err) == 0) {
+        fm_bde_close(bde);
+        fail(&errors, "BitLocker password volume opened without a password");
+    }
+    bde = NULL;
+    if (fm_bde_open(locked, "wrong", NULL, &bde, err, sizeof err) == 0) {
+        fm_bde_close(bde);
+        fail(&errors, "BitLocker password volume opened with the wrong password");
+    }
+    bde = NULL;
+    if (fm_bde_open(locked, "correct horse", NULL, &bde, err, sizeof err) != 0)
+        fail(&errors, "BitLocker password did not open the volume");
+    else {
+        if (fm_bde_pread(bde, mark, sizeof mark, 0x30000) != (int)sizeof mark ||
+            memcmp(mark, "FM-BDE-CLEARKEY", 15) != 0)
+            fail(&errors, "BitLocker password did not decrypt the volume data");
+        fm_bde_close(bde);
+    }
+    unlink(locked);
+    return errors;
+}
+
 static int test_info_files(void)
 {
     char dir[] = "/tmp/fmnt-info-XXXXXX";
@@ -1944,7 +2009,9 @@ static int test_volfs(void)
         !fm_volfs_supports("exfat") || !fm_volfs_supports("iso9660") || !fm_volfs_supports("zfs_member") ||
         !fm_volfs_supports("btrfs") || !fm_volfs_supports("xfs") || !fm_volfs_supports("f2fs") ||
         !fm_volfs_supports("minix") || !fm_volfs_supports("jfs") || !fm_volfs_supports("squashfs") ||
-        !fm_volfs_supports("apfs"))
+        !fm_volfs_supports("apfs") || !fm_volfs_supports("hfsplus") || !fm_volfs_supports("hfs") ||
+        !fm_volfs_supports("udf") || !fm_volfs_supports("ufs") || !fm_volfs_supports("reiserfs") ||
+        !fm_volfs_supports("nilfs2"))
         fail(&errors, "a supported filesystem was not recognized");
     if (fm_volfs_supports("refs"))
         fail(&errors, "a filesystem without a reader was reported as supported");
@@ -2131,7 +2198,8 @@ static int test_volfs(void)
     }
     {
         static const char *types[] = {"ext4", "ntfs", "apfs", "vfat", "exfat", "iso9660", "btrfs",
-                                      "xfs", "f2fs", "jfs", "squashfs", "minix", "zfs_member", NULL};
+                                      "xfs", "f2fs", "jfs", "squashfs", "minix", "zfs_member",
+                                      "hfsplus", "udf", "ufs", "reiserfs", "nilfs2", NULL};
         char junk[] = "/tmp/fm-junk-XXXXXX";
         int jfd;
         int t;
@@ -2215,6 +2283,46 @@ static int test_volfs(void)
             unlink(image);
             unlink(hello);
             rmdir(dir);
+        }
+    }
+    if (system("command -v mkudffs >/dev/null 2>&1") == 0) {
+        char image[] = "/tmp/fm-udf-XXXXXX";
+        char cmd[512];
+        int ifd;
+        if ((ifd = mkstemp(image)) >= 0) {
+            if (ftruncate(ifd, 8 * 1024 * 1024) == 0) {
+                snprintf(cmd, sizeof cmd, "mkudffs --media-type=hd --blocksize=2048 %s >/dev/null 2>&1", image);
+                if (system(cmd) == 0 && fm_volfs_open("udf", image, &fs, err, sizeof err) == 0) {
+                    if (fm_volfs_getattr(fs, "", &st) != 0 || !S_ISDIR(st.st_mode))
+                        fail(&errors, "UDF root directory was not readable");
+                    fm_volfs_close(fs);
+                    fs = NULL;
+                } else {
+                    fail(&errors, "UDF volume written by mkudffs could not be opened");
+                }
+            }
+            close(ifd);
+            unlink(image);
+        }
+    }
+    if (system("command -v mkfs.nilfs2 >/dev/null 2>&1") == 0) {
+        char image[] = "/tmp/fm-nilfs-XXXXXX";
+        char cmd[512];
+        int ifd;
+        if ((ifd = mkstemp(image)) >= 0) {
+            if (ftruncate(ifd, 32 * 1024 * 1024) == 0) {
+                snprintf(cmd, sizeof cmd, "mkfs.nilfs2 -f -B 256 %s >/dev/null 2>&1", image);
+                if (system(cmd) == 0 && fm_volfs_open("nilfs2", image, &fs, err, sizeof err) == 0) {
+                    if (fm_volfs_getattr(fs, "", &st) != 0 || !S_ISDIR(st.st_mode))
+                        fail(&errors, "NILFS2 root directory was not readable");
+                    fm_volfs_close(fs);
+                    fs = NULL;
+                } else {
+                    fail(&errors, "NILFS2 volume written by mkfs.nilfs2 could not be opened");
+                }
+            }
+            close(ifd);
+            unlink(image);
         }
     }
     return errors;
@@ -2481,6 +2589,7 @@ int fm_selftest(void)
     errors += test_structure_detail();
     errors += test_ldm_spaces_and_scan();
     errors += test_bitlocker_protectors();
+    errors += test_bitlocker_clear_key();
     errors += test_boot_kind();
     errors += test_carve_signatures();
     errors += test_info_files();

@@ -1,19 +1,34 @@
-#define FUSE_USE_VERSION 31
-
 #include "internal.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <fuse.h>
+#include <linux/fuse.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef FOPEN_DIRECT_IO
+#define FOPEN_DIRECT_IO (1 << 0)
+#endif
+#ifndef FOPEN_KEEP_CACHE
+#define FOPEN_KEEP_CACHE (1 << 1)
+#endif
+
+struct fuse_file_info {
+    int flags;
+    uint64_t fh;
+    unsigned direct_io;
+};
+
+typedef int (*fuse_fill_dir_t)(void *buf, const char *name, const struct stat *st, off_t off, int flags);
 
 #ifndef FS_IMMUTABLE_FL
 #define FS_IMMUTABLE_FL 0x00000010L
@@ -55,6 +70,7 @@ static gid_t g_gid;
 static time_t g_mtime;
 
 static int component_ok(const char *s, size_t n);
+static int fm_fuse_serve(const char *mountpoint);
 
 static int is_root_path(const char *path)
 {
@@ -271,9 +287,8 @@ static ino_t tagged_ino(const char *path, ino_t ino)
     return ino ^ ((ino_t)volume_ino(name) << 32);
 }
 
-static int fm_getattr(const char *path, struct stat *st, struct fuse_file_info *fi)
+static int fm_getattr(const char *path, struct stat *st)
 {
-    (void)fi;
     memset(st, 0, sizeof *st);
     if (is_root_path(path)) {
         st->st_mode = S_IFDIR | 0555;
@@ -342,14 +357,10 @@ static int vol_fill_cb(void *ctx, const char *name)
     return 0;
 }
 
-static int fm_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_t off,
-                      struct fuse_file_info *fi, enum fuse_readdir_flags flags)
+static int fm_readdir(const char *path, void *buf, fuse_fill_dir_t filler)
 {
     struct stat st;
     int i;
-    (void)off;
-    (void)fi;
-    (void)flags;
     if (!is_root_path(path)) {
         vol_ref ref;
         char backing[FM_PATH_MAX];
@@ -612,23 +623,9 @@ static int fm_ioctl(const char *path, int cmd, void *arg, struct fuse_file_info 
     return -ENOTTY;
 }
 
-static void *fm_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
-{
-    conn->max_read = 1024 * 1024;
-    cfg->kernel_cache = 1;
-    cfg->direct_io = 0;
-    cfg->attr_timeout = 0;
-    cfg->entry_timeout = 0;
-    cfg->negative_timeout = 0;
-    cfg->use_ino = 1;
-    cfg->intr = 1;
-    return NULL;
-}
-
-static void fm_destroy(void *private_data)
+static void fm_destroy(void)
 {
     int i;
-    (void)private_data;
     for (i = 0; i < g_nvols; i++) {
         if (g_vols[i].fs) {
             fm_volfs_close(g_vols[i].fs);
@@ -645,27 +642,6 @@ static void fm_destroy(void *private_data)
     fm_image_close(g_img);
     g_img = NULL;
 }
-
-static const struct fuse_operations fm_ops = {
-    .getattr = fm_getattr,
-    .readdir = fm_readdir,
-    .open = fm_open,
-    .read = fm_read,
-    .release = fm_release,
-    .readlink = fm_readlink,
-    .write = fm_write,
-    .truncate = (int (*)(const char *, off_t, struct fuse_file_info *))NULL,
-    .ioctl = fm_ioctl,
-    .init = fm_init,
-    .destroy = fm_destroy,
-    .unlink = (int (*)(const char *))fm_erofs,
-    .mkdir = (int (*)(const char *, mode_t))NULL,
-    .rmdir = (int (*)(const char *))fm_erofs,
-    .rename = NULL,
-    .chmod = NULL,
-    .chown = NULL,
-    .create = NULL,
-};
 
 static int conf_get(const char *dir, const char *key, char *out, size_t outlen)
 {
@@ -700,16 +676,6 @@ int fm_fuse_worker(const char *session_dir)
     char uidbuf[32];
     char gidbuf[32];
     char err[FM_ERR_MAX];
-    char options[192];
-    char *argv[] = {
-        "fallbackmounter",
-        "-f",
-        "-s",
-        "-o",
-        options,
-        mountpoint,
-        NULL
-    };
 
     err[0] = '\0';
     if (conf_get(session_dir, "backend", backend, sizeof backend) != 0 ||
@@ -724,8 +690,6 @@ int fm_fuse_worker(const char *session_dir)
         g_uid = (uid_t)strtoul(uidbuf, NULL, 10);
     if (conf_get(session_dir, "file_gid", gidbuf, sizeof gidbuf) == 0)
         g_gid = (gid_t)strtoul(gidbuf, NULL, 10);
-    snprintf(options, sizeof options,
-             "ro,nosuid,nodev,noexec,default_permissions,allow_other,max_read=1048576,fsname=fallbackmounter,subtype=fmnt");
     snprintf(g_session, sizeof g_session, "%s", session_dir);
     g_mtime = time(NULL);
     g_img = fm_image_open(backend, format, err, sizeof err);
@@ -768,6 +732,458 @@ int fm_fuse_worker(const char *session_dir)
             fclose(rf);
         }
     }
-    argv[5] = mountpoint;
-    return fuse_main(6, argv, &fm_ops, NULL);
+    return fm_fuse_serve(mountpoint);
+}
+
+#define FM_NODE_MAX 8192
+
+struct fm_node {
+    char path[FM_PATH_MAX];
+    uint64_t nlookup;
+    int used;
+};
+
+static struct fm_node g_nodes[FM_NODE_MAX];
+static uint64_t g_next_node = 2;
+
+static const char *node_path(uint64_t id)
+{
+    if (id == FUSE_ROOT_ID)
+        return "/";
+    if (id < FM_NODE_MAX && g_nodes[id].used)
+        return g_nodes[id].path;
+    return NULL;
+}
+
+static uint64_t node_get(const char *path)
+{
+    uint64_t i;
+    if (!path || strcmp(path, "/") == 0)
+        return FUSE_ROOT_ID;
+    for (i = 2; i < FM_NODE_MAX; i++) {
+        if (g_nodes[i].used && strcmp(g_nodes[i].path, path) == 0) {
+            g_nodes[i].nlookup++;
+            return i;
+        }
+    }
+    for (i = 0; i < FM_NODE_MAX; i++) {
+        uint64_t id = g_next_node;
+        g_next_node++;
+        if (g_next_node >= FM_NODE_MAX)
+            g_next_node = 2;
+        if (id < 2)
+            continue;
+        if (!g_nodes[id].used) {
+            snprintf(g_nodes[id].path, sizeof g_nodes[id].path, "%s", path);
+            g_nodes[id].nlookup = 1;
+            g_nodes[id].used = 1;
+            return id;
+        }
+    }
+    return 0;
+}
+
+static void node_forget(uint64_t id, uint64_t nlookup)
+{
+    if (id < 2 || id >= FM_NODE_MAX || !g_nodes[id].used)
+        return;
+    if (nlookup >= g_nodes[id].nlookup) {
+        g_nodes[id].used = 0;
+        g_nodes[id].nlookup = 0;
+        g_nodes[id].path[0] = '\0';
+    } else {
+        g_nodes[id].nlookup -= nlookup;
+    }
+}
+
+static void attr_from_stat(struct fuse_attr *a, const struct stat *st)
+{
+    memset(a, 0, sizeof *a);
+    a->ino = st->st_ino;
+    a->size = (uint64_t)st->st_size;
+    a->blocks = (uint64_t)st->st_blocks;
+    a->atime = (uint64_t)st->st_atime;
+    a->mtime = (uint64_t)st->st_mtime;
+    a->ctime = (uint64_t)st->st_ctime;
+    a->mode = st->st_mode;
+    a->nlink = (uint32_t)st->st_nlink;
+    a->uid = st->st_uid;
+    a->gid = st->st_gid;
+    a->rdev = (uint32_t)st->st_rdev;
+    a->blksize = st->st_blksize ? (uint32_t)st->st_blksize : 4096;
+}
+
+static int fuse_reply(int fd, uint64_t unique, int err, const void *payload, size_t n)
+{
+    struct fuse_out_header out;
+    struct iovec iov[2];
+    out.len = (uint32_t)(sizeof out + (err ? 0 : n));
+    out.error = err ? -err : 0;
+    if (out.error > 0)
+        out.error = -out.error;
+    out.unique = unique;
+    iov[0].iov_base = &out;
+    iov[0].iov_len = sizeof out;
+    iov[1].iov_base = (void *)payload;
+    iov[1].iov_len = err ? 0 : n;
+    if (writev(fd, iov, err || n == 0 ? 1 : 2) < 0)
+        return -1;
+    return 0;
+}
+
+struct dir_pack {
+    uint8_t *buf;
+    size_t cap;
+    size_t used;
+    size_t skip;
+    size_t seen;
+    int plus;
+    const char *parent;
+};
+
+static int pack_dirent(void *ctx, const char *name, const struct stat *st, off_t off, int flags)
+{
+    struct dir_pack *p = ctx;
+    size_t namelen = strlen(name);
+    size_t rec;
+    (void)off;
+    (void)flags;
+    if (p->seen++ < p->skip)
+        return 0;
+    if (p->plus) {
+        struct fuse_direntplus *d;
+        struct stat local;
+        char child[FM_PATH_MAX];
+        rec = FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET_DIRENTPLUS + namelen);
+        if (p->used + rec > p->cap)
+            return 1;
+        d = (struct fuse_direntplus *)(p->buf + p->used);
+        memset(d, 0, rec);
+        if (st)
+            local = *st;
+        else {
+            memset(&local, 0, sizeof local);
+            if (strcmp(p->parent, "/") == 0)
+                snprintf(child, sizeof child, "/%s", name);
+            else
+                snprintf(child, sizeof child, "%s/%s", p->parent, name);
+            if (strcmp(name, ".") == 0)
+                fm_getattr(p->parent, &local);
+            else if (strcmp(name, "..") == 0)
+                fm_getattr("/", &local);
+            else
+                fm_getattr(child, &local);
+        }
+        d->entry_out.nodeid = node_get(strcmp(name, ".") == 0 ? p->parent :
+                                       strcmp(name, "..") == 0 ? "/" : child);
+        d->entry_out.generation = 1;
+        d->entry_out.entry_valid = 1;
+        d->entry_out.attr_valid = 1;
+        attr_from_stat(&d->entry_out.attr, &local);
+        d->dirent.ino = local.st_ino ? local.st_ino : 1;
+        d->dirent.off = p->seen;
+        d->dirent.namelen = (uint32_t)namelen;
+        d->dirent.type = (local.st_mode >> 12) & 15;
+        memcpy(d->dirent.name, name, namelen);
+    } else {
+        struct fuse_dirent *d;
+        rec = FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET + namelen);
+        if (p->used + rec > p->cap)
+            return 1;
+        d = (struct fuse_dirent *)(p->buf + p->used);
+        memset(d, 0, rec);
+        d->ino = st && st->st_ino ? st->st_ino : 1;
+        d->off = p->seen;
+        d->namelen = (uint32_t)namelen;
+        d->type = st ? ((st->st_mode >> 12) & 15) : 0;
+        memcpy(d->name, name, namelen);
+    }
+    p->used += rec;
+    return 0;
+}
+
+static int join_child(const char *parent, const char *name, char *out, size_t outlen)
+{
+    if (!parent || !name || !name[0] || strchr(name, '/'))
+        return -1;
+    if (strcmp(parent, "/") == 0)
+        return snprintf(out, outlen, "/%s", name) < (int)outlen ? 0 : -1;
+    return snprintf(out, outlen, "%s/%s", parent, name) < (int)outlen ? 0 : -1;
+}
+
+static int handle_fuse(int fd, uint8_t *req, size_t n)
+{
+    struct fuse_in_header *in = (struct fuse_in_header *)req;
+    const uint8_t *arg = req + sizeof(*in);
+    size_t argn = n > sizeof(*in) ? n - sizeof(*in) : 0;
+    const char *path = node_path(in->nodeid);
+    struct stat st;
+    int rc;
+
+    if (in->opcode == FUSE_FORGET) {
+        struct fuse_forget_in *f = (struct fuse_forget_in *)arg;
+        if (argn >= sizeof *f)
+            node_forget(in->nodeid, f->nlookup);
+        return 0;
+    }
+    if (in->opcode == FUSE_BATCH_FORGET) {
+        struct fuse_batch_forget_in *b = (struct fuse_batch_forget_in *)arg;
+        struct fuse_forget_one *one = (struct fuse_forget_one *)(b + 1);
+        uint32_t i;
+        if (argn >= sizeof *b) {
+            for (i = 0; i < b->count && (uint8_t *)(one + i + 1) <= req + n; i++)
+                node_forget(one[i].nodeid, one[i].nlookup);
+        }
+        return 0;
+    }
+    if (in->opcode == FUSE_INIT) {
+        struct fuse_init_in *ii = (struct fuse_init_in *)arg;
+        struct fuse_init_out io;
+        memset(&io, 0, sizeof io);
+        io.major = FUSE_KERNEL_VERSION;
+        io.minor = argn >= sizeof *ii ? ii->minor : 7;
+        if (io.minor > FUSE_KERNEL_MINOR_VERSION)
+            io.minor = FUSE_KERNEL_MINOR_VERSION;
+        io.max_readahead = argn >= sizeof *ii ? ii->max_readahead : 131072;
+        io.flags = FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_MAX_PAGES;
+        io.max_write = 1024 * 1024;
+        io.max_pages = 256;
+        io.time_gran = 1;
+        return fuse_reply(fd, in->unique, 0, &io, sizeof io);
+    }
+    if (in->opcode == FUSE_DESTROY) {
+        fm_destroy();
+        fuse_reply(fd, in->unique, 0, NULL, 0);
+        return 1;
+    }
+    if (!path && in->opcode != FUSE_INTERRUPT)
+        return fuse_reply(fd, in->unique, ENOENT, NULL, 0);
+
+    switch (in->opcode) {
+    case FUSE_LOOKUP: {
+        char child[FM_PATH_MAX];
+        struct fuse_entry_out eo;
+        const char *name = (const char *)arg;
+        if (join_child(path, name, child, sizeof child) != 0)
+            return fuse_reply(fd, in->unique, ENOENT, NULL, 0);
+        rc = fm_getattr(child, &st);
+        if (rc != 0)
+            return fuse_reply(fd, in->unique, -rc, NULL, 0);
+        memset(&eo, 0, sizeof eo);
+        eo.nodeid = node_get(child);
+        eo.generation = 1;
+        eo.entry_valid = 1;
+        eo.attr_valid = 1;
+        attr_from_stat(&eo.attr, &st);
+        return fuse_reply(fd, in->unique, 0, &eo, sizeof eo);
+    }
+    case FUSE_GETATTR: {
+        struct fuse_attr_out ao;
+        rc = fm_getattr(path, &st);
+        if (rc != 0)
+            return fuse_reply(fd, in->unique, -rc, NULL, 0);
+        memset(&ao, 0, sizeof ao);
+        ao.attr_valid = 1;
+        attr_from_stat(&ao.attr, &st);
+        return fuse_reply(fd, in->unique, 0, &ao, sizeof ao);
+    }
+    case FUSE_READLINK: {
+        char buf[FM_PATH_MAX];
+        rc = fm_readlink(path, buf, sizeof buf);
+        if (rc != 0)
+            return fuse_reply(fd, in->unique, -rc, NULL, 0);
+        return fuse_reply(fd, in->unique, 0, buf, strlen(buf));
+    }
+    case FUSE_OPEN:
+    case FUSE_OPENDIR: {
+        struct fuse_open_in *oi = (struct fuse_open_in *)arg;
+        struct fuse_open_out oo;
+        struct fuse_file_info fi;
+        memset(&fi, 0, sizeof fi);
+        fi.flags = argn >= sizeof *oi ? (int)oi->flags : O_RDONLY;
+        if (in->opcode == FUSE_OPEN) {
+            rc = fm_open(path, &fi);
+            if (rc != 0)
+                return fuse_reply(fd, in->unique, -rc, NULL, 0);
+        }
+        memset(&oo, 0, sizeof oo);
+        oo.fh = fi.fh;
+        oo.open_flags = FOPEN_KEEP_CACHE;
+        return fuse_reply(fd, in->unique, 0, &oo, sizeof oo);
+    }
+    case FUSE_READ: {
+        struct fuse_read_in *ri = (struct fuse_read_in *)arg;
+        struct fuse_file_info fi;
+        uint8_t *buf;
+        uint32_t size;
+        if (argn < sizeof *ri)
+            return fuse_reply(fd, in->unique, EINVAL, NULL, 0);
+        size = ri->size;
+        if (size > 1024 * 1024)
+            size = 1024 * 1024;
+        buf = malloc(size ? size : 1);
+        if (!buf)
+            return fuse_reply(fd, in->unique, ENOMEM, NULL, 0);
+        memset(&fi, 0, sizeof fi);
+        fi.fh = ri->fh;
+        fi.flags = (int)ri->flags;
+        rc = fm_read(path, (char *)buf, size, (off_t)ri->offset, &fi);
+        if (rc < 0) {
+            free(buf);
+            return fuse_reply(fd, in->unique, -rc, NULL, 0);
+        }
+        rc = fuse_reply(fd, in->unique, 0, buf, (size_t)rc);
+        free(buf);
+        return rc;
+    }
+    case FUSE_RELEASE:
+    case FUSE_RELEASEDIR: {
+        struct fuse_release_in *ri = (struct fuse_release_in *)arg;
+        struct fuse_file_info fi;
+        memset(&fi, 0, sizeof fi);
+        if (argn >= sizeof *ri)
+            fi.fh = ri->fh;
+        if (in->opcode == FUSE_RELEASE)
+            fm_release(path, &fi);
+        return fuse_reply(fd, in->unique, 0, NULL, 0);
+    }
+    case FUSE_READDIR:
+    case FUSE_READDIRPLUS: {
+        struct fuse_read_in *ri = (struct fuse_read_in *)arg;
+        struct dir_pack pack;
+        uint32_t size;
+        if (argn < sizeof *ri)
+            return fuse_reply(fd, in->unique, EINVAL, NULL, 0);
+        size = ri->size;
+        if (size > 1024 * 1024)
+            size = 1024 * 1024;
+        pack.buf = malloc(size ? size : 1);
+        if (!pack.buf)
+            return fuse_reply(fd, in->unique, ENOMEM, NULL, 0);
+        pack.cap = size;
+        pack.used = 0;
+        pack.skip = (size_t)ri->offset;
+        pack.seen = 0;
+        pack.plus = in->opcode == FUSE_READDIRPLUS;
+        pack.parent = path;
+        rc = fm_readdir(path, &pack, pack_dirent);
+        if (rc != 0) {
+            free(pack.buf);
+            return fuse_reply(fd, in->unique, -rc, NULL, 0);
+        }
+        rc = fuse_reply(fd, in->unique, 0, pack.buf, pack.used);
+        free(pack.buf);
+        return rc;
+    }
+    case FUSE_STATFS: {
+        struct fuse_statfs_out so;
+        memset(&so, 0, sizeof so);
+        so.st.bsize = 4096;
+        so.st.frsize = 4096;
+        so.st.namelen = 255;
+        so.st.blocks = 1;
+        return fuse_reply(fd, in->unique, 0, &so, sizeof so);
+    }
+    case FUSE_ACCESS:
+        rc = fm_getattr(path, &st);
+        return fuse_reply(fd, in->unique, rc == 0 ? 0 : -rc, NULL, 0);
+    case FUSE_FLUSH:
+    case FUSE_FSYNC:
+    case FUSE_FSYNCDIR:
+        return fuse_reply(fd, in->unique, 0, NULL, 0);
+    case FUSE_IOCTL: {
+        struct fuse_ioctl_in *ii = (struct fuse_ioctl_in *)arg;
+        struct fuse_ioctl_out io;
+        long flags = 0;
+        struct fuse_file_info fi;
+        if (argn < sizeof *ii)
+            return fuse_reply(fd, in->unique, EINVAL, NULL, 0);
+        memset(&fi, 0, sizeof fi);
+        fi.fh = ii->fh;
+        rc = fm_ioctl(path, (int)ii->cmd, NULL, &fi, ii->flags, &flags);
+        if (rc != 0)
+            return fuse_reply(fd, in->unique, -rc, NULL, 0);
+        memset(&io, 0, sizeof io);
+        if (ii->out_size >= sizeof flags) {
+            uint8_t reply[sizeof io + sizeof flags];
+            memcpy(reply, &io, sizeof io);
+            memcpy(reply + sizeof io, &flags, sizeof flags);
+            return fuse_reply(fd, in->unique, 0, reply, sizeof reply);
+        }
+        return fuse_reply(fd, in->unique, 0, &io, sizeof io);
+    }
+    case FUSE_INTERRUPT:
+        return 0;
+    case FUSE_WRITE:
+    case FUSE_SETATTR:
+    case FUSE_CREATE:
+    case FUSE_UNLINK:
+    case FUSE_RMDIR:
+    case FUSE_MKDIR:
+    case FUSE_RENAME:
+    case FUSE_RENAME2:
+    case FUSE_SYMLINK:
+    case FUSE_LINK:
+    case FUSE_MKNOD:
+        return fuse_reply(fd, in->unique, EROFS, NULL, 0);
+    default:
+        return fuse_reply(fd, in->unique, ENOSYS, NULL, 0);
+    }
+}
+
+static int fm_fuse_serve(const char *mountpoint)
+{
+    int fd;
+    char opts[192];
+    uint8_t *buf;
+    size_t bufsz = 1024 * 1024 + 4096;
+
+    if (fm_ensure_fuse() != 0) {
+        fprintf(stderr, "fuse worker: cannot open /dev/fuse\n");
+        fm_destroy();
+        return 1;
+    }
+    fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        fprintf(stderr, "fuse worker: /dev/fuse: %s\n", strerror(errno));
+        fm_destroy();
+        return 1;
+    }
+    snprintf(opts, sizeof opts, "fd=%d,rootmode=40000,user_id=%u,group_id=%u,allow_other,default_permissions",
+             fd, (unsigned)getuid(), (unsigned)getgid());
+    if (mount("fallbackmounter", mountpoint, "fuse", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY, opts) != 0) {
+        fprintf(stderr, "fuse worker: mount %s: %s\n", mountpoint, strerror(errno));
+        close(fd);
+        fm_destroy();
+        return 1;
+    }
+    buf = malloc(bufsz);
+    if (!buf) {
+        umount2(mountpoint, MNT_DETACH);
+        close(fd);
+        fm_destroy();
+        return 1;
+    }
+    g_nodes[FUSE_ROOT_ID].used = 1;
+    snprintf(g_nodes[FUSE_ROOT_ID].path, sizeof g_nodes[FUSE_ROOT_ID].path, "/");
+    for (;;) {
+        ssize_t n = read(fd, buf, bufsz);
+        int stop;
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == ENODEV)
+                break;
+            break;
+        }
+        if (n < (ssize_t)sizeof(struct fuse_in_header))
+            break;
+        stop = handle_fuse(fd, buf, (size_t)n);
+        if (stop)
+            break;
+    }
+    free(buf);
+    close(fd);
+    fm_destroy();
+    return 0;
 }

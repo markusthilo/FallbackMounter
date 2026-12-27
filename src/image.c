@@ -28,6 +28,8 @@ struct fm_image {
     int *split_fds;
     uint64_t *split_end;
     fm_ewf *ewf;
+    fm_aff *aff;
+    void *vdisk;
 };
 
 static int pread_full_fd(int fd, void *buf, size_t n, uint64_t off)
@@ -432,6 +434,10 @@ static void image_free(fm_image *img)
         return;
     fm_ewf_close(img->ewf);
     img->ewf = NULL;
+    fm_aff_close(img->aff);
+    img->aff = NULL;
+    fm_vdisk_close(img->vdisk);
+    img->vdisk = NULL;
     if (img->split_fds) {
         for (i = 0; i < img->nsplits; i++) {
             if (img->split_fds[i] >= 0)
@@ -670,7 +676,7 @@ fm_image *fm_image_open(const char *path, const char *format_force, char *err, s
     format = detected;
     if (strcmp(format, "iso") == 0)
         format = "raw";
-    if (fm_qemu_name(format) || fm_format_wrapped(format) || strcmp(format, "aff") == 0) {
+    if (fm_format_wrapped(format)) {
         snprintf(err, errlen, "format %s must be opened through its decoder", detected);
         return NULL;
     }
@@ -691,6 +697,18 @@ fm_image *fm_image_open(const char *path, const char *format_force, char *err, s
         }
     } else if (strcmp(format, "block") == 0 || strcmp(format, "raw") == 0) {
         if (open_block_or_raw(img, path, strcmp(format, "block") == 0, err, errlen) != 0) {
+            image_free(img);
+            return NULL;
+        }
+    } else if (strcmp(format, "aff") == 0) {
+        img->aff = fm_aff_open(path, &img->size, err, errlen);
+        if (!img->aff) {
+            image_free(img);
+            return NULL;
+        }
+    } else if (fm_qemu_name(format)) {
+        img->vdisk = fm_vdisk_open(path, format, &img->size, err, errlen);
+        if (!img->vdisk) {
             image_free(img);
             return NULL;
         }
@@ -749,6 +767,10 @@ int fm_image_pread(fm_image *img, void *buf, size_t n, uint64_t off)
 
     if (img->ewf)
         return fm_ewf_pread(img->ewf, buf, n, off);
+    if (img->aff)
+        return fm_aff_pread(img->aff, buf, n, off);
+    if (img->vdisk)
+        return fm_vdisk_pread(img->vdisk, buf, n, off);
     return pread_full_fd(img->fd, buf, n, off);
 }
 
@@ -760,6 +782,13 @@ int fm_nbd_connect(const char *image, const char *qemu_format, char *dev, size_t
     int logfd;
     int st = 0;
 
+    snprintf(err, errlen, "this image format is opened by the in-tree reader");
+    (void)image;
+    (void)qemu_format;
+    (void)dev;
+    (void)devlen;
+    (void)pid_out;
+    return -1;
     if (!fm_have_cmd("qemu-nbd")) {
         snprintf(err, errlen,
                  "qemu-nbd is required for this image (Arch: qemu-img, Debian: qemu-utils)");
@@ -832,7 +861,6 @@ int fm_nbd_disconnect(const char *dev)
         if (rc == 0)
             return 0;
     }
-    if (!fm_have_cmd("qemu-nbd"))
-        return -1;
-    return fm_exec_ok(argv, NULL, NULL, 0);
+    (void)argv;
+    return -1;
 }

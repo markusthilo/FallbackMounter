@@ -83,12 +83,9 @@ int fm_umount_path(const char *path, int lazy, char *err, size_t errlen)
         err[0] = '\0';
     if (!path || !path[0] || !fm_is_mounted(path))
         return 0;
-    argv[n++] = "umount";
-    if (lazy)
-        argv[n++] = "-l";
-    argv[n++] = (char *)path;
-    argv[n++] = NULL;
-    if (fm_exec_ok(argv, NULL, local, sizeof local) == 0)
+    (void)argv;
+    (void)n;
+    if (fm_umount_sys(path, lazy, local, sizeof local) == 0)
         return 0;
     trim_copy(local);
     if (err && errlen)
@@ -226,29 +223,7 @@ int fm_mount_fs(const char *dev, const char *target, const char *fstype, uid_t u
 
 int fm_blkid_type(const char *dev, char *type, size_t typelen, char *label, size_t labellen)
 {
-    char *argv[] = {"blkid", "-p", "-c", "/dev/null", "-o", "export", (char *)dev, NULL};
-    char out[2048];
-    char err[256];
-    int st = 0;
-    char *line;
-    char *save = NULL;
-
-    if (type && typelen)
-        type[0] = '\0';
-    if (label && labellen)
-        label[0] = '\0';
-    out[0] = '\0';
-    if (fm_exec(argv, NULL, &st, out, sizeof out, err, sizeof err) != 0)
-        return -1;
-    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
-        return -1;
-    for (line = strtok_r(out, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        if (strncmp(line, "TYPE=", 5) == 0 && type && typelen)
-            snprintf(type, typelen, "%s", line + 5);
-        else if (strncmp(line, "LABEL=", 6) == 0 && label && labellen)
-            snprintf(label, labellen, "%s", line + 6);
-    }
-    return type && type[0] ? 0 : -1;
+    return fm_identify_path(dev, type, typelen, label, labellen);
 }
 
 static int dev_is_ro(const char *dev)
@@ -271,19 +246,11 @@ static int dev_is_ro(const char *dev)
 
 int fm_dm_remove(const char *name)
 {
-    char *info[] = {"dmsetup", "info", "--noheadings", "-c", "-o", "name", (char *)name, NULL};
-    char *rm[] = {"dmsetup", "remove", "--noudevsync", "--force", (char *)name, NULL};
-    char out[128];
-    int st = 0;
-
     if (!name || !name[0])
         return 0;
-    out[0] = '\0';
-    if (fm_exec(info, NULL, &st, out, sizeof out, NULL, 0) != 0)
+    if (!fm_dm_ioctl_exists(name))
         return 0;
-    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
-        return 0;
-    return fm_exec_ok(rm, NULL, NULL, 0);
+    return fm_dm_ioctl_remove(name);
 }
 
 int fm_boot_kind(const uint8_t *boot, size_t n)
@@ -310,38 +277,23 @@ int fm_boot_kind(const uint8_t *boot, size_t n)
 int fm_dm_table(const char *name, const char *table, char *dev, size_t devlen, char *err, size_t errlen)
 {
     char node[96];
-    char errout[512];
-    char *create[] = {"dmsetup", "create", "--readonly", "--noudevsync", "--addnodeoncreate", (char *)name,
-                      NULL};
-    char *plain[] = {"dmsetup", "create", "--readonly", "--noudevsync", (char *)name, NULL};
     int i;
 
-    if (!fm_have_cmd("dmsetup")) {
-        snprintf(err, errlen, "dmsetup is required (Arch: device-mapper, Debian: dmsetup)");
-        return -1;
-    }
     if (!name || !name[0] || !table || !table[0]) {
         snprintf(err, errlen, "internal error: missing device-mapper target");
         return -1;
     }
+    if (fm_dm_ioctl_exists(name))
+        fm_dm_remove(name);
+    if (fm_dm_ioctl_create(name, table, dev, devlen, err, errlen) != 0)
+        return -1;
     snprintf(node, sizeof node, "/dev/mapper/%s", name);
-    errout[0] = '\0';
-    if (fm_exec_ok(create, table, errout, sizeof errout) != 0) {
-        if (access(node, F_OK) == 0 || strstr(errout, "already exists"))
-            fm_dm_remove(name);
-        errout[0] = '\0';
-        if (fm_exec_ok(plain, table, errout, sizeof errout) != 0) {
-            fm_trim_trailing(errout);
-            snprintf(err, errlen, "dmsetup create %s failed%s%s", name, errout[0] ? ": " : "", errout);
-            fm_dm_remove(name);
-            return -1;
-        }
-    }
     for (i = 0; i < 20 && access(node, F_OK) != 0; i++)
         usleep(50000);
     if (access(node, F_OK) != 0 || !dev_is_ro(node)) {
         fm_dm_remove(name);
-        snprintf(err, errlen, access(node, F_OK) != 0 ? "dmsetup did not create %s" : "%s is not read-only", node);
+        snprintf(err, errlen, access(node, F_OK) != 0 ? "device-mapper did not create %s" : "%s is not read-only",
+                 node);
         return -1;
     }
     snprintf(dev, devlen, "%s", node);

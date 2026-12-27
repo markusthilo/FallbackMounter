@@ -1438,7 +1438,7 @@ static int wizard(void)
             cursor = nrows - 1;
         draw_begin();
         draw_text(" Mount an image", 1, NULL);
-        draw_text(fm_is_root() ? " running as root" : " mount uses sudo, and asks for a password only when sudo needs one",
+        draw_text(fm_is_root() ? " running as root" : " mount, export, and unmount need root",
                   0, NULL);
         body = g_rows - 6;
         if (body < 4)
@@ -2305,6 +2305,7 @@ static void help_screen(void)
     draw_text(" fallbackmounter mount -p p1,ntfs IMAGE mounts that partition as NTFS.", 0, NULL);
     draw_text(" fallbackmounter mount -p p1,auto IMAGE mounts only that partition.", 0, NULL);
     draw_text(" fallbackmounter mount -m IMAGE IMAGE mounts several images as one session.", 0, NULL);
+    draw_text(" LVM and RAID are rebuilt, and LUKS and BitLocker decrypted, first.", 0, NULL);
     draw_text(" NTFS shadow copies are rebuilt as p1s1, p1s2, ...", 0, NULL);
     draw_text(" Linux RAID and LVM are assembled across every image in a -m session.", 0, NULL);
     draw_text(" Windows dynamic disks are assembled read-only as ldm0, ldm1, ...", 0, NULL);
@@ -2312,7 +2313,7 @@ static void help_screen(void)
     draw_text(" probe shows the assumed structure and can save it as text, JSON, or password hashes.", 0, NULL);
     draw_text(" The volume mounts exist only while the image is mounted.", 0, NULL);
     draw_text(" umount removes those mounts.", 0, NULL);
-    draw_text(" Mount, export, and unmount use sudo, and ask only when sudo needs a password.", 0, NULL);
+    draw_text(" Mount, export, and unmount need root.", 0, NULL);
     draw_text(" export IMAGE... TARGETDIR copies volumes into MD5_content_p1 and MD5_meta_p1.", 0, NULL);
     draw_text(" Archives and virtual disks in that copy are opened beside the file as NAME.content.", 0, NULL);
     draw_text(" File metadata includes the original path, type, MD5, and SHA1.", 0, NULL);
@@ -2323,10 +2324,10 @@ static void help_screen(void)
     draw_text(" There is no write-overlay cache.", 0, NULL);
     draw_text(" ", 0, NULL);
     draw_text(" Raw, split raw, block devices and EWF are read directly.", 0, NULL);
-    draw_text(" qcow, vmdk, vdi, vhd, vhdx, qed, parallels, bochs and dmg use qemu-nbd.", 0, NULL);
+    draw_text(" qcow, vmdk, vdi, vhd, vhdx, qed, parallels, bochs and dmg are read by this program.", 0, NULL);
     draw_text(" zip, tar, rar, 7z, gzip, bzip2, xz, zstd and lz4 can be the source.", 0, NULL);
     draw_text(" An encrypted archive uses --passphrase or --pass-list.", 0, NULL);
-    draw_text(" AFF uses affuse when it is installed.", 0, NULL);
+    draw_text(" AFF is read by this program.", 0, NULL);
     draw_text(" Filesystems are read by this program. Kernel filesystem drivers are not used.", 0, NULL);
     draw_text(" ", 0, NULL);
     draw_text(" A path field is the first control. Tab completes it, then moves on.", 0, NULL);

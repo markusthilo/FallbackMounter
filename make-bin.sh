@@ -1,7 +1,7 @@
 #!/bin/sh
 # Compile fallbackmounter.
 #   ./make-bin.sh
-#   ./make-bin.sh --deps     install build libraries and packaged external tools, then compile
+#   ./make-bin.sh --deps     install the compiler, then compile
 #   ./make-bin.sh --pronom   download the PRONOM signature file, then compile
 #   ./make-bin.sh --test     compile, then run --self-test
 #   ./make-bin.sh --deb      compile, then build dist/*.deb (needs dpkg-deb)
@@ -20,17 +20,15 @@ usage() {
 Compile fallbackmounter.
 
   $0
-  $0 --deps     install build libraries and packaged external tools, then compile
+  $0 --deps     install the compiler, then compile
   $0 --pronom   download the PRONOM signature file, then compile
   $0 --test     compile, then run ./fallbackmounter --self-test
   $0 --deb      compile, then build a Debian package into dist/
 
---deps uses pacman, apt, dnf, zypper, or apk. It installs libfuse 3 and zlib,
-plus dmsetup, util-linux, kmod, bsdtar, bzip2, xz, zstd, lz4,
-and the packaged readers (qemu-nbd, affuse, cryptsetup, dislocker, lvm,
-mdadm, ldmtool, 7z). Filesystem contents are read by the program.
-A distribution that does not ship one of the optional tools is reported,
-and the compile continues. gzip decompression is done by the program.
+--deps uses pacman, apt, dnf, zypper, or apk. It installs gcc, make, and a static
+C library. The compiled binary carries zlib, crypto, compression, archive, and
+volume readers. Runtime needs the Linux kernel: FUSE, NBD, device-mapper, and
+bind mounts.
 
 --pronom saves the file published at
   $PRONOM_URL
@@ -82,18 +80,6 @@ missing_deps() {
     fi
     if ! command -v make >/dev/null 2>&1; then
         echo "missing: make" >&2
-        missing=1
-    fi
-    if ! command -v pkg-config >/dev/null 2>&1 && ! command -v pkgconf >/dev/null 2>&1; then
-        echo "missing: pkg-config" >&2
-        missing=1
-    fi
-    if ! pkg_config --exists fuse3 2>/dev/null; then
-        echo "missing: libfuse3 (Debian: libfuse3-dev, Arch: fuse3, Fedora: fuse3-devel)" >&2
-        missing=1
-    fi
-    if ! pkg_config --exists zlib 2>/dev/null; then
-        echo "missing: zlib (Debian: zlib1g-dev, Arch: zlib, Fedora: zlib-devel)" >&2
         missing=1
     fi
     return "$missing"
@@ -160,46 +146,24 @@ install_deps() {
     if printf '%s' "$family" | grep -Eq ' arch | cachyos | manjaro | endeavouros ' ||
         { command -v pacman >/dev/null 2>&1 && ! command -v apt-get >/dev/null 2>&1 &&
           ! command -v dnf >/dev/null 2>&1; }; then
-        run_root pacman -S --needed --noconfirm \
-            base-devel pkgconf fuse3 zlib device-mapper util-linux kmod \
-            libarchive bzip2 xz zstd lz4 qemu-img cryptsetup lvm2 mdadm libldm
-        optional_pacman dislocker afflib 7zip unrar pigz lbzip2 pbzip2 unzip
+        run_root pacman -S --needed --noconfirm base-devel
     elif printf '%s' "$family" | grep -Eq ' debian | ubuntu | mint | pop ' ||
         { command -v apt-get >/dev/null 2>&1 && ! command -v dnf >/dev/null 2>&1 &&
           ! command -v pacman >/dev/null 2>&1; }; then
         run_root apt-get update
-        run_root apt-get install -y \
-            build-essential pkgconf libfuse3-dev zlib1g-dev libzstd-dev \
-            fuse3 dmsetup util-linux kmod libarchive-tools \
-            bzip2 xz-utils zstd lz4 qemu-utils cryptsetup lvm2 mdadm ldmtool
-        optional_apt dislocker afflib-tools 7zip p7zip-full pigz lbzip2 pbzip2 unzip
+        run_root apt-get install -y build-essential
     elif printf '%s' "$family" | grep -Eq ' fedora | rhel | centos | rocky | alma | nobara ' ||
         { command -v dnf >/dev/null 2>&1; }; then
-        run_root dnf install -y \
-            gcc make pkgconf-pkg-config fuse3-devel zlib-devel libzstd-devel \
-            fuse3 device-mapper util-linux kmod \
-            bsdtar bzip2 xz zstd lz4 qemu-img cryptsetup lvm2 mdadm libldm
-        optional_dnf dislocker afftools 7zip pigz lbzip2 pbzip2 unzip
+        run_root dnf install -y gcc make glibc-static
     elif printf '%s' "$family" | grep -Eq ' suse | sles ' ||
         { command -v zypper >/dev/null 2>&1; }; then
-        run_root zypper --non-interactive install --no-recommends \
-            gcc make pkgconf-pkg-config fuse3-devel zlib-devel libzstd-devel \
-            fuse3 device-mapper util-linux kmod \
-            qemu-tools cryptsetup lvm2 mdadm ldmtool \
-            bsdtar libarchive bzip2 xz zstd lz4
-        optional_zypper dislocker afflib 7zip p7zip pigz lbzip2 pbzip2 unzip
+        run_root zypper --non-interactive install --no-recommends gcc make glibc-devel-static
     elif printf '%s' "$family" | grep -Eq ' alpine ' ||
         { command -v apk >/dev/null 2>&1; }; then
-        run_root apk add \
-            build-base pkgconf fuse3-dev zlib-dev zstd-dev \
-            fuse3 device-mapper util-linux libarchive-tools bzip2 xz zstd lz4 kmod \
-            qemu-img cryptsetup lvm2 mdadm
-        optional_apk dislocker afflib 7zip pigz lbzip2 pbzip2 unzip
+        run_root apk add build-base
     else
         echo "Do not know how to install packages on this system." >&2
-        echo "Need gcc, make, pkg-config, libfuse 3, and zlib." >&2
-        echo "Mounting also needs dmsetup, mount, losetup, blkid, modprobe, sudo, qemu-nbd, cryptsetup, lvm, mdadm, and ldmtool." >&2
-        echo "Optional programs: affuse, dislocker, bsdtar, 7z, unrar, bzip2, xz, zstd, lz4." >&2
+        echo "Need gcc and make." >&2
         exit 1
     fi
 }

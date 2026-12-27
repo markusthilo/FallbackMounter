@@ -23,6 +23,7 @@
 #define FM_MAX_VG 8
 #define FM_MAX_HELPER 16
 #define FM_MAX_VSS 12
+#define FM_MAX_BDE 24
 #define FM_MAX_RAID 8
 #define FM_MAX_MD 8
 #define FM_MAX_MD_MEM 32
@@ -77,6 +78,9 @@ typedef struct fm_state {
     char vss_devs[FM_MAX_VSS][64];
     pid_t vss_pids[FM_MAX_VSS];
     int nvss;
+    char bde_devs[FM_MAX_BDE][64];
+    pid_t bde_pids[FM_MAX_BDE];
+    int nbde;
     char raid_devs[FM_MAX_RAID][64];
     pid_t raid_pids[FM_MAX_RAID];
     int nraidnbd;
@@ -107,6 +111,7 @@ struct fm_staged {
     char force[32];
     char md5[33];
     int partno;
+    int layer;
 };
 
 typedef struct fm_decoded {
@@ -258,6 +263,10 @@ static int state_save(const fm_state *st)
         fprintf(f, "vss_dev=%s\n", st->vss_devs[i]);
         fprintf(f, "vss_pid=%d\n", (int)st->vss_pids[i]);
     }
+    for (i = 0; i < st->nbde; i++) {
+        fprintf(f, "bde_dev=%s\n", st->bde_devs[i]);
+        fprintf(f, "bde_pid=%d\n", (int)st->bde_pids[i]);
+    }
     for (i = 0; i < st->nraidnbd; i++) {
         fprintf(f, "raid_dev=%s\n", st->raid_devs[i]);
         fprintf(f, "raid_pid=%d\n", (int)st->raid_pids[i]);
@@ -399,6 +408,15 @@ static int state_load_file(const char *path, fm_state *st)
         } else if (strcmp(key, "vss_pid") == 0) {
             if (st->nvss > 0)
                 st->vss_pids[st->nvss - 1] = (pid_t)atoi(val);
+        } else if (strcmp(key, "bde_dev") == 0) {
+            if (st->nbde < FM_MAX_BDE) {
+                snprintf(st->bde_devs[st->nbde], sizeof st->bde_devs[0], "%s", val);
+                st->bde_pids[st->nbde] = 0;
+                st->nbde++;
+            }
+        } else if (strcmp(key, "bde_pid") == 0) {
+            if (st->nbde > 0)
+                st->bde_pids[st->nbde - 1] = (pid_t)atoi(val);
         } else if (strcmp(key, "raid_dev") == 0) {
             if (st->nraidnbd < FM_MAX_RAID) {
                 snprintf(st->raid_devs[st->nraidnbd], sizeof st->raid_devs[0], "%s", val);
@@ -583,52 +601,13 @@ static int decode_open(const char *source, const char *workdir, const fm_mount_o
     }
     use = path;
     qfmt = fm_qemu_name(d->detected);
-    if (qfmt) {
-        if (!fm_is_root()) {
-            snprintf(err, errlen, "%s images need root and qemu-nbd to read the contained bytes",
-                     d->detected);
-            snprintf(d->note, sizeof d->note, "%s", err);
-            return -1;
-        }
-        if (fm_nbd_connect(use, qfmt, d->nbd_dev, sizeof d->nbd_dev, &d->nbd_pid, err, errlen) != 0)
-            return -1;
-        snprintf(d->backend, sizeof d->backend, "%s", d->nbd_dev);
-        snprintf(d->open_format, sizeof d->open_format, "block");
-        note_join(d->note, sizeof d->note, "decoded with qemu-nbd --read-only --cache=none");
-    } else if (strcmp(d->detected, "aff") == 0) {
-        char log[FM_PATH_MAX];
-        char *argv[4];
-        if (!fm_have_cmd("affuse")) {
-            snprintf(err, errlen, "AFF images need affuse (Debian: afflib-tools, Arch: afflib)");
-            return -1;
-        }
-        if (!workdir) {
-            snprintf(err, errlen, "internal error: missing work directory for affuse");
-            return -1;
-        }
-        snprintf(d->aff_mount, sizeof d->aff_mount, "%s/aff", workdir);
-        if (fm_mkdir_p(d->aff_mount, 0700) != 0) {
-            snprintf(err, errlen, "cannot create %s", d->aff_mount);
-            return -1;
-        }
-        snprintf(log, sizeof log, "%s/affuse.log", workdir);
-        argv[0] = "affuse";
-        argv[1] = (char *)use;
-        argv[2] = d->aff_mount;
-        argv[3] = NULL;
-        d->aff_pid = spawn_helper(argv, log);
-        if (wait_pred(d->aff_pid, mount_ready, d->aff_mount, err, errlen, "affuse") != 0)
-            return -1;
-        if (find_regular_file(d->aff_mount, d->backend, sizeof d->backend) != 0) {
-            snprintf(err, errlen, "affuse did not expose a raw image");
-            return -1;
-        }
-        snprintf(d->open_format, sizeof d->open_format, "raw");
-        note_join(d->note, sizeof d->note, "decoded with affuse");
-    } else {
-        snprintf(d->backend, sizeof d->backend, "%s", use);
-        snprintf(d->open_format, sizeof d->open_format, "%s", d->detected);
-    }
+    snprintf(d->backend, sizeof d->backend, "%s", use);
+    snprintf(d->open_format, sizeof d->open_format, "%s", d->detected);
+    if (qfmt)
+        note_join(d->note, sizeof d->note, "decoded by the program");
+    else if (strcmp(d->detected, "aff") == 0)
+        note_join(d->note, sizeof d->note, "decoded by the program");
+    (void)workdir;
     d->img = fm_image_open(d->backend, d->open_format, err, errlen);
     if (!d->img)
         return -1;
@@ -1065,7 +1044,6 @@ static int push_pub(fm_state *st, const char *path)
 
 static int bind_public(fm_state *st, const char *src, const char *dst, int is_dir, char *err, size_t errlen)
 {
-    char *argv[] = {"mount", "--bind", (char *)src, (char *)dst, NULL};
     char local[256];
     struct stat stbuf;
 
@@ -1101,7 +1079,7 @@ static int bind_public(fm_state *st, const char *src, const char *dst, int is_di
         close(fd);
         (void)chown(dst, st->file_uid, st->file_gid);
     }
-    if (fm_exec_ok(argv, NULL, local, sizeof local) != 0) {
+    if (fm_bind_mount(src, dst, local, sizeof local) != 0) {
         fm_trim_trailing(local);
         snprintf(err, errlen, "cannot bind %s: %s", dst, local[0] ? local : "mount failed");
         if (is_dir)
@@ -1207,16 +1185,6 @@ static int wanted_part(const fm_mount_opts *opt, const fm_part *part)
         return 0;
     }
     return part->mount_default;
-}
-
-static int push_loop(fm_state *st, const char *dev)
-{
-    if (st->nloops >= FM_MAX_LOOP)
-        return -1;
-    snprintf(st->loops[st->nloops], sizeof st->loops[0], "%s", dev);
-    st->nloops++;
-    state_save(st);
-    return 0;
 }
 
 static int push_dm(fm_state *st, const char *name)
@@ -1516,16 +1484,15 @@ static int handle_volume(fm_job *job, const char *dev, int partno, const char *n
                          const char *hint);
 static void assemble_raids(fm_job *job);
 static void activate_lvms(fm_job *job);
+static void assemble_ldm(fm_job *job);
+static int type_is_layer(const char *type);
+static void assemble_layers(fm_job *job);
 static int stop_mds(fm_state *st, int strict, char *err, size_t errlen);
 
 static int queue_lvm(fm_job *job, const char *dev, int partno, int depth)
 {
     if (!job->opt->try_lvm) {
         add_item(job->rep, partno, "", "LVM2_member", 0, "LVM left inactive");
-        return 0;
-    }
-    if (!fm_have_cmd("lvm")) {
-        add_item(job->rep, partno, "", "LVM2_member", 0, "lvm2 is not installed");
         return 0;
     }
     if (job->nlvm >= FM_MAX_LVM) {
@@ -1542,119 +1509,43 @@ static int queue_lvm(fm_job *job, const char *dev, int partno, int depth)
 
 static int handle_lvm(fm_job *job, const char *dev, int partno, int depth)
 {
-    char config[FM_PATH_MAX];
-    char out[4096];
     char err[FM_ERR_MAX];
-    char vg[128];
-    char *line;
-    char *save = NULL;
-    int st = 0;
-    char *pvs[12];
-    char *on[14];
-    char *lvs_argv[16];
+    const char *devs[FM_MAX_LVM];
+    int ndevs = 0;
+    int i;
+    fm_lvm *lv;
 
-    if (lvm_filter(job, dev, config, sizeof config) != 0)
-        return 0;
-    pvs[0] = "lvm";
-    pvs[1] = "pvs";
-    pvs[2] = "--readonly";
-    pvs[3] = "--config";
-    pvs[4] = config;
-    pvs[5] = "--noheadings";
-    pvs[6] = "-o";
-    pvs[7] = "vg_name";
-    pvs[8] = (char *)dev;
-    pvs[9] = NULL;
-    out[0] = '\0';
-    err[0] = '\0';
-    if (fm_exec(pvs, NULL, &st, out, sizeof out, err, sizeof err) != 0 || !WIFEXITED(st) ||
-        WEXITSTATUS(st) != 0) {
-        fm_trim_trailing(err);
+    (void)dev;
+    for (i = 0; i < job->nlvm && ndevs < FM_MAX_LVM; i++)
+        devs[ndevs++] = job->lvm[i].dev;
+    if (ndevs == 0)
+        devs[ndevs++] = dev;
+    lv = fm_lvm_open(devs, ndevs, err, sizeof err);
+    if (!lv) {
         add_item(job->rep, partno, "", "LVM2_member", 0, err[0] ? err : "cannot read LVM physical volume");
         return 0;
     }
-    line = out;
-    while (*line == ' ' || *line == '\t')
-        line++;
-    fm_trim_trailing(line);
-    snprintf(vg, sizeof vg, "%s", line);
-    if (!vg[0]) {
-        add_item(job->rep, partno, "", "LVM2_member", 0, "physical volume has no volume group name");
-        return 0;
-    }
-    if (vg_ours(job, vg))
-        return 0;
-    if (vg_on_host(job, vg)) {
-        char msg[192];
-        snprintf(msg, sizeof msg, "volume group %s is already present on this host; not activated", vg);
-        add_item(job->rep, partno, "", "LVM2_member", 0, msg);
-        return 0;
-    }
-    on[0] = "lvm";
-    on[1] = "vgchange";
-    on[2] = "--readonly";
-    on[3] = "--partial";
-    on[4] = "-ay";
-    on[5] = "--config";
-    on[6] = config;
-    on[7] = vg;
-    on[8] = NULL;
-    err[0] = '\0';
-    if (fm_exec_ok(on, NULL, err, sizeof err) != 0) {
-        /* Read-only activation can report a lock error after the logical
-           volumes are already visible. Keep going when the group can be listed. */
-        fm_trim_trailing(err);
-    }
-    if (job->st->nvgs < FM_MAX_VG) {
-        snprintf(job->st->vgs[job->st->nvgs], sizeof job->st->vgs[0], "%s", vg);
-        job->st->nvgs++;
-        state_save(job->st);
-    }
-    lvs_argv[0] = "lvm";
-    lvs_argv[1] = "lvs";
-    lvs_argv[2] = "--readonly";
-    lvs_argv[3] = "--noheadings";
-    lvs_argv[4] = "--separator";
-    lvs_argv[5] = "|";
-    lvs_argv[6] = "--config";
-    lvs_argv[7] = config;
-    lvs_argv[8] = "-o";
-    lvs_argv[9] = "lv_name,lv_path";
-    lvs_argv[10] = vg;
-    lvs_argv[11] = NULL;
-    out[0] = '\0';
-    if (fm_exec(lvs_argv, NULL, &st, out, sizeof out, err, sizeof err) != 0 || !out[0]) {
-        add_item(job->rep, partno, "", "LVM2_member", 0,
-                 err[0] ? err : "cannot list logical volumes");
-        return 0;
-    }
-    save = NULL;
-    for (line = strtok_r(out, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        char *bar;
+    for (i = 0; i < fm_lvm_count(lv); i++) {
+        char ndev[64];
+        char log[FM_PATH_MAX];
         char lvname[64];
-        char leaf[80];
         char dir[80];
-        while (*line == ' ' || *line == '\t')
-            line++;
-        bar = strchr(line, '|');
-        if (!bar)
+        pid_t pid = 0;
+        fm_sanitize_name(fm_lvm_name(lv, i), lvname, sizeof lvname);
+        snprintf(log, sizeof log, "%s/lvm-%s.log", job->st->dir, lvname);
+        if (fm_nbd_serve_lvm(devs, ndevs, i, log, ndev, sizeof ndev, &pid, err, sizeof err) != 0) {
+            add_item(job->rep, partno, lvname, "LVM", 0, err[0] ? err : "cannot serve logical volume");
             continue;
-        *bar = '\0';
-        fm_trim_trailing(line);
-        fm_sanitize_name(line, lvname, sizeof lvname);
-        {
-            int wr = job->image_md5[0]
-                         ? snprintf(dir, sizeof dir, "%s_p%d-%s", job->image_md5, partno, lvname)
-                         : snprintf(dir, sizeof dir, "p%d-%s", partno, lvname);
-            if (wr < 0 || wr >= (int)sizeof dir) {
-                add_item(job->rep, partno, lvname, "LVM", 0, "logical volume name does not fit");
-                continue;
-            }
         }
-        snprintf(leaf, sizeof leaf, "%s", bar + 1);
-        fm_trim_trailing(leaf);
-        handle_volume(job, leaf, partno, dir, depth + 1, "");
+        if (job->st->nbde < FM_MAX_BDE) {
+            snprintf(job->st->bde_devs[job->st->nbde], sizeof job->st->bde_devs[0], "%s", ndev);
+            job->st->bde_pids[job->st->nbde] = pid;
+            job->st->nbde++;
+        }
+        snprintf(dir, sizeof dir, "p%d-%s", partno, lvname);
+        handle_volume(job, ndev, partno, dir, depth + 1, "");
     }
+    fm_lvm_close(lv);
     return 0;
 }
 
@@ -1670,73 +1561,45 @@ static void activate_lvms(fm_job *job)
     if (n > FM_MAX_LVM)
         n = FM_MAX_LVM;
     memcpy(mem, job->lvm, (size_t)n * sizeof mem[0]);
+    handle_lvm(job, mem[0].dev, mem[0].partno, mem[0].depth);
     job->nlvm = 0;
-    for (i = 0; i < n; i++) {
-        int j;
-        int span = 0;
-        snprintf(job->image_md5, sizeof job->image_md5, "%s", mem[i].md5);
-        for (j = 0; j < n; j++) {
-            if (mem[j].md5[0] && mem[i].md5[0] && strcmp(mem[j].md5, mem[i].md5) != 0)
-                span = 1;
-        }
-        if (span)
-            snprintf(job->image_md5, sizeof job->image_md5, "span");
-        handle_lvm(job, mem[i].dev, mem[i].partno, mem[i].depth);
-    }
+    (void)i;
 }
 
-static int luks_try(const char *dev, const char *map, const char *key_path, const char *pass)
+static int luks_try(fm_job *job, const char *dev, const char *key_path, const char *pass, char *nbd_out,
+                    size_t nbdlen)
 {
-    char piped[544];
+    char log[FM_PATH_MAX];
     char err[FM_ERR_MAX];
-    char *argv[12];
-    int n = 0;
-    int rc;
-    argv[n++] = "cryptsetup";
-    argv[n++] = "open";
-    argv[n++] = "--readonly";
-    argv[n++] = "--type";
-    argv[n++] = "luks";
-    argv[n++] = "--key-file";
-    argv[n++] = key_path ? (char *)key_path : "-";
-    argv[n++] = (char *)dev;
-    argv[n++] = (char *)map;
-    argv[n++] = NULL;
+    pid_t pid = 0;
+
+    snprintf(log, sizeof log, "%s/luks-%d.log", job->st->dir, job->st->nbde);
     err[0] = '\0';
-    if (key_path) {
-        rc = fm_exec_ok(argv, NULL, err, sizeof err);
-    } else {
-        snprintf(piped, sizeof piped, "%s", pass ? pass : "");
-        rc = fm_exec_ok(argv, piped, err, sizeof err);
-        explicit_bzero(piped, sizeof piped);
+    if (fm_nbd_serve_luks(dev, pass, key_path, log, nbd_out, nbdlen, &pid, err, sizeof err) != 0)
+        return -1;
+    if (job->st->nbde < FM_MAX_BDE) {
+        snprintf(job->st->bde_devs[job->st->nbde], sizeof job->st->bde_devs[0], "%s", nbd_out);
+        job->st->bde_pids[job->st->nbde] = pid;
+        job->st->nbde++;
+        state_save(job->st);
     }
-    if (rc != 0) {
-        char *close_argv[] = {"cryptsetup", "close", (char *)map, NULL};
-        fm_exec_ok(close_argv, NULL, NULL, 0);
-    }
-    return rc;
+    return 0;
 }
 
 static int handle_luks(fm_job *job, const char *dev, int partno, const char *name, int depth)
 {
-    char map[80];
     char mapper[128];
     char prompt[160];
     char secret[512];
     int attempt;
     int i;
 
+    mapper[0] = '\0';
     if (!job->opt->try_luks) {
         add_item(job->rep, partno, name, "crypto_LUKS", 0, "LUKS left closed");
         return 0;
     }
-    if (!fm_have_cmd("cryptsetup")) {
-        add_item(job->rep, partno, name, "crypto_LUKS", 0, "cryptsetup is not installed");
-        return 0;
-    }
-    snprintf(map, sizeof map, "fm%sc%d", job->st->id, job->st->ncrypts);
-    snprintf(mapper, sizeof mapper, "/dev/mapper/%s", map);
-    if (job->opt->key_file && luks_try(dev, map, job->opt->key_file, NULL) == 0)
+    if (job->opt->key_file && luks_try(job, dev, job->opt->key_file, NULL, mapper, sizeof mapper) == 0)
         goto opened;
     for (i = 0; job->opt->key_files && i < job->opt->nkey_files; i++) {
         const char *path = job->opt->key_files[i];
@@ -1744,10 +1607,11 @@ static int handle_luks(fm_job *job, const char *dev, int partno, const char *nam
             continue;
         if (job->opt->key_file && strcmp(path, job->opt->key_file) == 0)
             continue;
-        if (luks_try(dev, map, path, NULL) == 0)
+        if (luks_try(job, dev, path, NULL, mapper, sizeof mapper) == 0)
             goto opened;
     }
-    if (job->opt->passphrase && job->opt->passphrase[0] && luks_try(dev, map, NULL, job->opt->passphrase) == 0) {
+    if (job->opt->passphrase && job->opt->passphrase[0] &&
+        luks_try(job, dev, NULL, job->opt->passphrase, mapper, sizeof mapper) == 0) {
         remember_secret(job, job->opt->passphrase);
         goto opened;
     }
@@ -1755,7 +1619,7 @@ static int handle_luks(fm_job *job, const char *dev, int partno, const char *nam
         const char *candidate = job->opt->passphrases[i];
         if (!candidate || !candidate[0])
             continue;
-        if (luks_try(dev, map, NULL, candidate) == 0) {
+        if (luks_try(job, dev, NULL, candidate, mapper, sizeof mapper) == 0) {
             remember_secret(job, candidate);
             goto opened;
         }
@@ -1769,7 +1633,7 @@ static int handle_luks(fm_job *job, const char *dev, int partno, const char *nam
         }
         if (supplied)
             continue;
-        if (luks_try(dev, map, NULL, job->secrets[i]) == 0)
+        if (luks_try(job, dev, NULL, job->secrets[i], mapper, sizeof mapper) == 0)
             goto opened;
     }
     for (attempt = 0; attempt < 3; attempt++) {
@@ -1783,7 +1647,7 @@ static int handle_luks(fm_job *job, const char *dev, int partno, const char *nam
             add_item(job->rep, partno, name, "crypto_LUKS", 0, "passphrase not provided");
             return 0;
         }
-        if (luks_try(dev, map, NULL, secret) == 0) {
+        if (luks_try(job, dev, NULL, secret, mapper, sizeof mapper) == 0) {
             remember_secret(job, secret);
             explicit_bzero(secret, sizeof secret);
             goto opened;
@@ -1793,82 +1657,34 @@ static int handle_luks(fm_job *job, const char *dev, int partno, const char *nam
     add_item(job->rep, partno, name, "crypto_LUKS", 0, "passphrase did not open this volume");
     return 0;
 opened:
-    if (job->st->ncrypts < FM_MAX_CRYPT) {
-        snprintf(job->st->crypts[job->st->ncrypts], sizeof job->st->crypts[0], "%s", map);
-        job->st->ncrypts++;
-        state_save(job->st);
-    }
     return handle_volume(job, mapper, partno, name, depth + 1, "");
 }
 
-static void bitlocker_stop(pid_t pid, const char *dest)
+static int bitlocker_try(fm_job *job, const char *dev, const char *name, const char *secret, const char *key_file,
+                         char *nbd_out, size_t nbdlen)
 {
-    fm_umount_path(dest, 1, NULL, 0);
-    if (pid > 1) {
-        kill(pid, SIGTERM);
-        waitpid(pid, NULL, 0);
-    }
-}
-
-static int bitlocker_try(fm_job *job, const char *dev, const char *name, const char *secret, int recovery,
-                         char *loop_out, size_t looplen)
-{
-    char dest[FM_PATH_MAX];
-    char file[FM_PATH_MAX];
     char log[FM_PATH_MAX];
     char err[FM_ERR_MAX];
-    char *argv[10];
-    pid_t pid;
+    pid_t pid = 0;
+    int slot;
 
-    snprintf(dest, sizeof dest, "%s/bitlocker-%s", job->st->dir, name);
-    if (fm_mkdir_p(dest, 0700) != 0)
+    if (job->st->nbde >= FM_MAX_BDE)
         return -1;
-    snprintf(log, sizeof log, "%s/dislocker.log", job->st->dir);
-    argv[0] = "dislocker";
-    argv[1] = "-r";
-    argv[2] = "-V";
-    argv[3] = (char *)dev;
-    argv[4] = recovery ? "-p" : "-u";
-    argv[5] = (char *)secret;
-    argv[6] = dest;
-    argv[7] = NULL;
-    pid = spawn_helper(argv, log);
-    snprintf(file, sizeof file, "%s/dislocker-file", dest);
+    snprintf(log, sizeof log, "%s/bitlocker-%s.log", job->st->dir, name);
     err[0] = '\0';
-    if (pid < 0 || wait_pred(pid, file_ready, file, err, sizeof err, "dislocker") != 0) {
-        bitlocker_stop(pid, dest);
+    if (fm_nbd_serve_bde(dev, secret, key_file, log, nbd_out, nbdlen, &pid, err, sizeof err) != 0)
         return -1;
-    }
-    if (fm_loop_attach(file, 0, 0, 512, loop_out, looplen, err, sizeof err) != 0 || !fm_loop_is_ro(loop_out)) {
-        bitlocker_stop(pid, dest);
-        return -1;
-    }
-    if (job->st->nhelpers >= FM_MAX_HELPER || (pid > 0 && job->st->nhelper_pids >= FM_MAX_HELPER)) {
-        fm_loop_detach(loop_out);
-        bitlocker_stop(pid, dest);
-        return -1;
-    }
-    snprintf(job->st->helpers[job->st->nhelpers], sizeof job->st->helpers[0], "%s", dest);
-    job->st->nhelpers++;
-    if (pid > 0)
-        job->st->helper_pids[job->st->nhelper_pids++] = pid;
+    slot = job->st->nbde;
+    snprintf(job->st->bde_devs[slot], sizeof job->st->bde_devs[0], "%s", nbd_out);
+    job->st->bde_pids[slot] = pid;
+    job->st->nbde++;
     state_save(job->st);
-    push_loop(job->st, loop_out);
     return 0;
-}
-
-static int bitlocker_with(fm_job *job, const char *dev, const char *name, const char *secret, char *loop_out,
-                          size_t looplen)
-{
-    int recovery = fm_recovery_password(secret);
-    if (bitlocker_try(job, dev, name, secret, recovery, loop_out, looplen) == 0)
-        return 0;
-    return bitlocker_try(job, dev, name, secret, !recovery, loop_out, looplen);
 }
 
 static int handle_bitlocker(fm_job *job, const char *dev, int partno, const char *name, int depth)
 {
-    char target_loop[64];
+    char target[64];
     char prompt[192];
     char secret[512];
     int attempt;
@@ -1878,24 +1694,33 @@ static int handle_bitlocker(fm_job *job, const char *dev, int partno, const char
         add_item(job->rep, partno, name, "BitLocker", 0, "BitLocker left closed");
         return 0;
     }
-    if (!fm_have_cmd("dislocker")) {
-        add_item(job->rep, partno, name, "BitLocker", 0,
-                 "dislocker is not installed (Debian: dislocker, Arch: dislocker)");
-        return 0;
+    target[0] = '\0';
+    if (bitlocker_try(job, dev, name, NULL, NULL, target, sizeof target) == 0)
+        return handle_volume(job, target, partno, name, depth + 1, "");
+    if (job->opt->key_file &&
+        bitlocker_try(job, dev, name, NULL, job->opt->key_file, target, sizeof target) == 0)
+        return handle_volume(job, target, partno, name, depth + 1, "");
+    for (i = 0; job->opt->key_files && i < job->opt->nkey_files; i++) {
+        const char *path = job->opt->key_files[i];
+        if (!path || !path[0])
+            continue;
+        if (job->opt->key_file && strcmp(path, job->opt->key_file) == 0)
+            continue;
+        if (bitlocker_try(job, dev, name, NULL, path, target, sizeof target) == 0)
+            return handle_volume(job, target, partno, name, depth + 1, "");
     }
-    target_loop[0] = '\0';
     if (job->opt->passphrase && job->opt->passphrase[0] &&
-        bitlocker_with(job, dev, name, job->opt->passphrase, target_loop, sizeof target_loop) == 0) {
+        bitlocker_try(job, dev, name, job->opt->passphrase, NULL, target, sizeof target) == 0) {
         remember_secret(job, job->opt->passphrase);
-        return handle_volume(job, target_loop, partno, name, depth + 1, "");
+        return handle_volume(job, target, partno, name, depth + 1, "");
     }
     for (i = 0; job->opt->passphrases && i < job->opt->npassphrases; i++) {
         const char *candidate = job->opt->passphrases[i];
         if (!candidate || !candidate[0])
             continue;
-        if (bitlocker_with(job, dev, name, candidate, target_loop, sizeof target_loop) == 0) {
+        if (bitlocker_try(job, dev, name, candidate, NULL, target, sizeof target) == 0) {
             remember_secret(job, candidate);
-            return handle_volume(job, target_loop, partno, name, depth + 1, "");
+            return handle_volume(job, target, partno, name, depth + 1, "");
         }
     }
     for (i = 0; i < job->nsecrets; i++) {
@@ -1907,8 +1732,8 @@ static int handle_bitlocker(fm_job *job, const char *dev, int partno, const char
         }
         if (supplied)
             continue;
-        if (bitlocker_with(job, dev, name, job->secrets[i], target_loop, sizeof target_loop) == 0)
-            return handle_volume(job, target_loop, partno, name, depth + 1, "");
+        if (bitlocker_try(job, dev, name, job->secrets[i], NULL, target, sizeof target) == 0)
+            return handle_volume(job, target, partno, name, depth + 1, "");
     }
     for (attempt = 0; attempt < 3; attempt++) {
         if (attempt == 0)
@@ -1922,10 +1747,10 @@ static int handle_bitlocker(fm_job *job, const char *dev, int partno, const char
             add_item(job->rep, partno, name, "BitLocker", 0, "password not provided");
             return 0;
         }
-        if (bitlocker_with(job, dev, name, secret, target_loop, sizeof target_loop) == 0) {
+        if (bitlocker_try(job, dev, name, secret, NULL, target, sizeof target) == 0) {
             remember_secret(job, secret);
             explicit_bzero(secret, sizeof secret);
-            return handle_volume(job, target_loop, partno, name, depth + 1, "");
+            return handle_volume(job, target, partno, name, depth + 1, "");
         }
         explicit_bzero(secret, sizeof secret);
     }
@@ -2050,14 +1875,34 @@ static int raid_type(const char *type)
                     strcmp(type, "ddf_raid_member") == 0);
 }
 
+static int type_is_layer(const char *type)
+{
+    return type && (strcmp(type, "crypto_LUKS") == 0 || strcmp(type, "BitLocker") == 0 ||
+                    strcmp(type, "LVM2_member") == 0 || strcmp(type, "LDM") == 0 || raid_type(type));
+}
+
+static void assemble_layers(fm_job *job)
+{
+    int i;
+    for (i = 0; i < 8; i++) {
+        int want = job->want_ldm;
+        int queued = job->nraid;
+        int lvm = job->nlvm;
+        if (!want && queued <= 0 && lvm <= 0)
+            break;
+        if (job->nlvm > 0)
+            activate_lvms(job);
+        if (job->nraid > 0)
+            assemble_raids(job);
+        if (want)
+            assemble_ldm(job);
+    }
+}
+
 static int queue_raid(fm_job *job, const char *dev, int partno, const char *name)
 {
     if (!job->opt->try_raid) {
         add_item(job->rep, partno, name, "linux_raid_member", 0, "RAID left unassembled");
-        return 0;
-    }
-    if (!fm_have_cmd("mdadm") && !job->opt->raid_level_set) {
-        add_item(job->rep, partno, name, "linux_raid_member", 0, "mdadm is not installed");
         return 0;
     }
     if (job->nraid >= FM_MAX_MD_MEM) {
@@ -2095,6 +1940,14 @@ static void canonical_type(const char *in, char *out, size_t len)
         snprintf(out, len, "vfat");
     else if (strcmp(tmp, "zfs") == 0 || strcmp(tmp, "zfs_member") == 0)
         snprintf(out, len, "zfs_member");
+    else if (strcmp(tmp, "hfs") == 0 || strcmp(tmp, "hfsx") == 0 || strcmp(tmp, "hfs+") == 0)
+        snprintf(out, len, "hfsplus");
+    else if (strcmp(tmp, "nilfs") == 0)
+        snprintf(out, len, "nilfs2");
+    else if (strcmp(tmp, "reiser") == 0)
+        snprintf(out, len, "reiserfs");
+    else if (strcmp(tmp, "ufs1") == 0 || strcmp(tmp, "ufs2") == 0)
+        snprintf(out, len, "ufs");
     else if (strcmp(tmp, "ldm") == 0)
         snprintf(out, len, "LDM");
     else if (strcmp(tmp, "storage_spaces") == 0 || strcmp(tmp, "spaces") == 0 ||
@@ -2187,11 +2040,37 @@ static int uncover(fm_job *job, const char *dev, int partno, const char *name, i
     for (i = 0; i < table->nparts; i++) {
         fm_part *p = &table->parts[i];
         char cname[64];
+        char type[64];
+        char label[128];
         if (p->container || !child[i][0])
+            continue;
+        type[0] = '\0';
+        label[0] = '\0';
+        if (!type_is_layer(p->fs_guess)) {
+            if (fm_blkid_type(child[i], type, sizeof type, label, sizeof label) != 0 || !type_is_layer(type))
+                continue;
+        }
+        snprintf(cname, sizeof cname, "%.*sp%d", 48, name && name[0] ? name : "vol", p->number);
+        handle_volume(job, child[i], partno, cname, depth + 1, p->fs_guess);
+    }
+    assemble_layers(job);
+    for (i = 0; i < table->nparts; i++) {
+        fm_part *p = &table->parts[i];
+        char cname[64];
+        char type[64];
+        char label[128];
+        if (p->container || !child[i][0])
+            continue;
+        type[0] = '\0';
+        label[0] = '\0';
+        if (type_is_layer(p->fs_guess))
+            continue;
+        if (fm_blkid_type(child[i], type, sizeof type, label, sizeof label) == 0 && type_is_layer(type))
             continue;
         snprintf(cname, sizeof cname, "%.*sp%d", 48, name && name[0] ? name : "vol", p->number);
         handle_volume(job, child[i], partno, cname, depth + 1, p->fs_guess);
     }
+    assemble_layers(job);
     free(child);
     free(table);
     return 1;
@@ -2271,8 +2150,12 @@ static int handle_volume(fm_job *job, const char *dev, int partno, const char *n
     if (depth == 0 && job->force_type[0]) {
         canonical_type(job->force_type, type, sizeof type);
         fm_blkid_type(dev, ignored, sizeof ignored, label, sizeof label);
-    } else if (fm_blkid_type(dev, type, sizeof type, label, sizeof label) != 0 && hint && hint[0]) {
-        snprintf(type, sizeof type, "%s", hint);
+    } else {
+        fm_blkid_type(dev, type, sizeof type, label, sizeof label);
+        if (hint && type_is_layer(hint))
+            snprintf(type, sizeof type, "%s", hint);
+        else if (!type[0] && hint && hint[0])
+            snprintf(type, sizeof type, "%s", hint);
     }
     if (!type[0] && uncover(job, dev, partno, name, depth, type, sizeof type) == 1)
         return 0;
@@ -2363,6 +2246,8 @@ static int handle_volume(fm_job *job, const char *dev, int partno, const char *n
             return 0;
         }
         publish_fs_views(job, mount_dev, partno, name, type);
+        if (strcmp(type, "ntfs") == 0 || strcmp(type, "ntfs3") == 0)
+            mount_shadows(job, mount_dev, partno, name);
         if (boot_note[0] && label[0])
             snprintf(detail, sizeof detail, "%s, %s, read-only", label, boot_note);
         else if (boot_note[0])
@@ -2374,8 +2259,6 @@ static int handle_volume(fm_job *job, const char *dev, int partno, const char *n
     }
     add_item(job->rep, partno, name, type, 1, detail);
     announce_volume(job, name, target, sizeof target);
-    if (strcmp(type, "ntfs") == 0 || strcmp(type, "ntfs3") == 0)
-        mount_shadows(job, dev, partno, name);
     return 0;
 }
 
@@ -2497,30 +2380,19 @@ static int md_sysfs(const char *block, const char *attr, char *buf, size_t len)
 static int md_examine(const char *dev, char *uuid, size_t uuidlen, char *level, size_t levellen, char *mdname,
                       size_t mdnamelen, int *devices)
 {
-    char *argv[] = {"mdadm", "--examine", "--export", "--config=none", (char *)dev, NULL};
-    char out[4096];
+    fm_raid_geo geo;
     char err[512];
-    char *line;
-    char *save = NULL;
-    int st = 0;
 
     uuid[0] = '\0';
     level[0] = '\0';
     mdname[0] = '\0';
     *devices = 0;
-    out[0] = '\0';
-    if (fm_exec(argv, NULL, &st, out, sizeof out, err, sizeof err) != 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+    err[0] = '\0';
+    if (fm_raid_read_member(dev, &geo, err, sizeof err) != 0)
         return -1;
-    for (line = strtok_r(out, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        if (strncmp(line, "MD_UUID=", 8) == 0)
-            snprintf(uuid, uuidlen, "%s", line + 8);
-        else if (strncmp(line, "MD_LEVEL=", 9) == 0)
-            snprintf(level, levellen, "%s", line + 9);
-        else if (strncmp(line, "MD_NAME=", 8) == 0)
-            snprintf(mdname, mdnamelen, "%s", line + 8);
-        else if (strncmp(line, "MD_DEVICES=", 11) == 0)
-            *devices = atoi(line + 11);
-    }
+    snprintf(uuid, uuidlen, "%s", geo.uuid);
+    snprintf(level, levellen, "raid%d", geo.level);
+    *devices = geo.raid_disks;
     return uuid[0] ? 0 : -1;
 }
 
@@ -2574,15 +2446,18 @@ static int md_set_readonly(const char *block)
 
 static int md_stop(const char *dev)
 {
-    char err[256];
-    char *argv[] = {"mdadm", "--stop", "--config=none", (char *)dev, NULL};
-
-    err[0] = '\0';
-    if (fm_exec_ok(argv, NULL, err, sizeof err) == 0)
+    int fd;
+    if (!dev || !dev[0])
         return 0;
-    if (strstr(err, "No such") || strstr(err, "does not appear") || strstr(err, "not an md"))
-        return 0;
-    return -1;
+    fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : -1;
+    if (ioctl(fd, _IO(9, 0x32), 0) != 0 && errno != EINVAL && errno != ENODEV) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
 }
 
 static int stop_mds(fm_state *st, int strict, char *err, size_t errlen)
@@ -2606,7 +2481,7 @@ static int stop_mds(fm_state *st, int strict, char *err, size_t errlen)
     state_save(st);
     if (strict && st->nmds > 0) {
         if (err && errlen)
-            snprintf(err, errlen, "mdadm --stop %s failed", st->mds[0]);
+            snprintf(err, errlen, "cannot stop %s", st->mds[0]);
         return -1;
     }
     return 0;
@@ -2700,8 +2575,6 @@ static void release_session_raid(const fm_state *st)
     int n;
     int i;
 
-    if (!fm_have_cmd("mdadm"))
-        return;
     n = md_list(names, 64);
     for (i = 0; i < n; i++) {
         char path[160];
@@ -2737,7 +2610,7 @@ static void release_image_raid(const char *nbd_dev)
     int n;
     int i;
 
-    if (!nbd_dev || strncmp(nbd_dev, "/dev/nbd", 8) != 0 || !fm_have_cmd("mdadm"))
+    if (!nbd_dev || strncmp(nbd_dev, "/dev/nbd", 8) != 0)
         return;
     nbd = strrchr(nbd_dev, '/');
     nbd = nbd ? nbd + 1 : nbd_dev;
@@ -3060,46 +2933,18 @@ static void assemble_raids(fm_job *job)
                 continue;
             }
             if (!ready) {
-                argv[argc++] = "mdadm";
-                argv[argc++] = "--assemble";
-                argv[argc++] = "--readonly";
-                argv[argc++] = "--run";
-                argv[argc++] = "--config=none";
-                argv[argc++] = path;
-                for (j = 0; j < ng; j++)
-                    argv[argc++] = mem[group[j]].dev;
-                argv[argc] = NULL;
+                char ndev[64];
+                pid_t pid = 0;
+                (void)argv;
+                (void)argc;
                 err[0] = '\0';
-                if (fm_exec_ok(argv, NULL, err, sizeof err) != 0) {
-                    if (array_holding(group, mem, ng, held, sizeof held) == 0 &&
-                        (md_is_readonly(held) || md_set_readonly(held) == 0)) {
-                        snprintf(path, sizeof path, "/dev/%s", held);
-                    } else {
-                        char ndev[64];
-                        pid_t pid = 0;
-                        fm_trim_trailing(err);
-                        if (reconstruct_raid(job, mem, group, ng, info[i].level, ndev, sizeof ndev, &pid, err,
-                                             sizeof err) != 0) {
-                            add_item(job->rep, mem[group[0]].partno, mem[group[0]].name, info[i].level, 0,
-                                     err[0] ? err : "mdadm --assemble --readonly failed");
-                            continue;
-                        }
-                        snprintf(path, sizeof path, "%s", ndev);
-                    }
-                } else {
-                    const char *base;
-                    if (realpath(path, resolved) == NULL)
-                        snprintf(resolved, sizeof resolved, "%s", path);
-                    base = strrchr(resolved, '/');
-                    base = base ? base + 1 : resolved;
-                    if (!md_is_readonly(base) && md_set_readonly(base) != 0) {
-                        md_stop(path);
-                        add_item(job->rep, mem[group[0]].partno, mem[group[0]].name, info[i].level, 0,
-                                 "array did not stay read-only; stopped");
-                        continue;
-                    }
-                    snprintf(path, sizeof path, "%s", resolved);
+                if (reconstruct_raid(job, mem, group, ng, info[i].level, ndev, sizeof ndev, &pid, err,
+                                     sizeof err) != 0) {
+                    add_item(job->rep, mem[group[0]].partno, mem[group[0]].name, info[i].level, 0,
+                             err[0] ? err : "cannot reconstruct the RAID array");
+                    continue;
                 }
+                snprintf(path, sizeof path, "%s", ndev);
             }
         }
         if (realpath(path, resolved) == NULL)
@@ -3233,9 +3078,7 @@ static int teardown(fm_state *st, int lazy, int strict, char *err, size_t errlen
     /* The FUSE process is what holds the volume devices open. It has to exit
        before device-mapper, LUKS, and NBD can be released. */
     if (st->fuse_mount[0]) {
-        char *um[] = {"fusermount3", "-u", st->fuse_mount, NULL};
-        if (fm_umount_path(st->fuse_mount, lazy, NULL, 0) != 0)
-            fm_exec_ok(um, NULL, NULL, 0);
+        fm_umount_path(st->fuse_mount, lazy, NULL, 0);
     }
     kill_pid(st->fuse_pid);
     st->fuse_pid = 0;
@@ -3251,19 +3094,11 @@ static int teardown(fm_state *st, int lazy, int strict, char *err, size_t errlen
     }
     st->nmounts = 0;
     stop_mds(st, 0, NULL, 0);
-    for (i = 0; i < st->ncrypts; i++) {
-        char *argv[] = {"cryptsetup", "close", "--deferred", st->crypts[i], NULL};
-        char *plain[] = {"cryptsetup", "close", st->crypts[i], NULL};
-        if (fm_exec_ok(plain, NULL, NULL, 0) != 0)
-            fm_exec_ok(argv, NULL, NULL, 0);
-    }
+    for (i = 0; i < st->ncrypts; i++)
+        fm_dm_ioctl_remove(st->crypts[i]);
     st->ncrypts = 0;
-    for (i = 0; i < st->nvgs; i++) {
-        char *ro[] = {"lvm", "vgchange", "--readonly", "-an", st->vgs[i], NULL};
-        char *rw[] = {"lvm", "vgchange", "-an", st->vgs[i], NULL};
-        if (fm_exec_ok(ro, NULL, NULL, 0) != 0)
-            fm_exec_ok(rw, NULL, NULL, 0);
-    }
+    for (i = 0; i < st->nvgs; i++)
+        fm_dm_ioctl_remove(st->vgs[i]);
     st->nvgs = 0;
     if (stop_mds(st, strict && !lazy, err, errlen) != 0) {
         state_save(st);
@@ -3291,6 +3126,17 @@ static int teardown(fm_state *st, int lazy, int strict, char *err, size_t errlen
         st->vss_pids[i] = 0;
     }
     st->nvss = 0;
+    for (i = st->nbde - 1; i >= 0; i--) {
+        int wait_i;
+        if (st->bde_devs[i][0])
+            fm_nbd_disconnect(st->bde_devs[i]);
+        for (wait_i = 0; wait_i < 50 && st->bde_pids[i] > 1 && kill(st->bde_pids[i], 0) == 0; wait_i++)
+            usleep(100000);
+        kill_pid(st->bde_pids[i]);
+        st->bde_devs[i][0] = '\0';
+        st->bde_pids[i] = 0;
+    }
+    st->nbde = 0;
     for (i = st->nraidnbd - 1; i >= 0; i--) {
         int wait_i;
         if (st->raid_devs[i][0])
@@ -3610,78 +3456,42 @@ static void assemble_ldm(fm_job *job)
         add_item(job->rep, partno, pname, "LDM", 0, "LDM left unassembled");
         return;
     }
-    if (!fm_have_cmd("ldmtool")) {
-        add_item(job->rep, partno, pname, "LDM", 0, "ldmtool is not installed");
-        return;
-    }
     nbd = job->st->nbd_dev;
     if (!nbd || !nbd[0]) {
         add_item(job->rep, partno, pname, "LDM", 0, "no read-only disk device for LDM");
         return;
     }
-    nbefore = list_mapper(before, 128);
     {
-        const char *disks[FM_MAX_IMAGES];
-        int ndisks = 0;
-        int d;
-        disks[ndisks++] = nbd;
-        for (d = 0; d < job->st->nmore_nbd && ndisks < FM_MAX_IMAGES; d++) {
-            if (job->st->more_nbd[d][0])
-                disks[ndisks++] = job->st->more_nbd[d];
+        fm_ldm *ld = fm_ldm_open(nbd, err, sizeof err);
+        int nvol;
+        if (!ld) {
+            add_item(job->rep, partno, pname, "LDM", 0, err[0] ? err : "cannot read the LDM database");
+            return;
         }
-        err[0] = '\0';
-        for (d = 0; d < ndisks; d++) {
-            char *argv[] = {"ldmtool", "-d", (char *)disks[d], "create", "all", NULL};
-            char one[FM_ERR_MAX];
-            one[0] = '\0';
-            if (fm_exec_ok(argv, NULL, one, sizeof one) != 0 && !err[0])
-                snprintf(err, sizeof err, "%s", one[0] ? one : "ldmtool create failed");
-        }
+        nvol = fm_ldm_count(ld);
+        fm_ldm_close(ld);
+        nfresh = nvol;
     }
-    for (pass = 0; pass < 20 && nfresh == 0; pass++) {
-        int nafter = list_mapper(after, 128);
-        for (i = 0; i < nafter && nfresh < FM_MAX_LDM; i++) {
-            char node[96];
-            if (mapper_listed(before, nbefore, after[i]))
-                continue;
-            snprintf(node, sizeof node, "/dev/mapper/%s", after[i]);
-            {
-                int ours = slaves_ours(node, nbd);
-                int d;
-                for (d = 0; !ours && d < job->st->nmore_nbd; d++)
-                    ours = slaves_ours(node, job->st->more_nbd[d]);
-                if (!ours)
-                    continue;
-            }
-            snprintf(fresh[nfresh], sizeof fresh[0], "%s", after[i]);
-            nfresh++;
-        }
-        if (nfresh == 0)
-            usleep(50000);
-    }
-    if (nfresh == 0) {
-        fm_trim_trailing(err);
-        add_item(job->rep, partno, pname, "LDM", 0, err[0] ? err : "ldmtool did not create a volume from this disk");
-        return;
-    }
-    qsort(fresh, (size_t)nfresh, sizeof fresh[0], mapper_cmp);
+    (void)before;
+    (void)after;
+    (void)nbefore;
+    (void)pass;
     for (i = 0; i < nfresh; i++) {
         char node[96];
         char mount_name[80];
-        snprintf(node, sizeof node, "/dev/mapper/%s", fresh[i]);
-        if (force_ro(node) != 0) {
-            fm_dm_remove(fresh[i]);
-            add_item(job->rep, partno, fresh[i], "LDM", 0, "volume did not stay read-only; removed");
+        char log[FM_PATH_MAX];
+        pid_t pid = 0;
+        snprintf(log, sizeof log, "%s/ldm-%d.log", job->st->dir, i);
+        if (fm_nbd_serve_ldm(nbd, i, log, node, sizeof node, &pid, err, sizeof err) != 0) {
+            add_item(job->rep, partno, pname, "LDM", 0, err[0] ? err : "cannot serve LDM volume");
             continue;
         }
-        if (job->st->nldms >= FM_MAX_LDM) {
-            fm_dm_remove(fresh[i]);
-            add_item(job->rep, partno, fresh[i], "LDM", 0, "too many LDM volumes");
-            continue;
+        if (job->st->nbde < FM_MAX_BDE) {
+            snprintf(job->st->bde_devs[job->st->nbde], sizeof job->st->bde_devs[0], "%s", node);
+            job->st->bde_pids[job->st->nbde] = pid;
+            job->st->nbde++;
         }
-        snprintf(job->st->ldms[job->st->nldms], sizeof job->st->ldms[0], "%s", node);
-        job->st->nldms++;
-        state_save(job->st);
+        snprintf(fresh[i], sizeof fresh[0], "%s", node);
         if (job->ldm_md5[0])
             snprintf(mount_name, sizeof mount_name, "%s_ldm%d", job->ldm_md5, i);
         else
@@ -3868,27 +3678,46 @@ static void stage_disk(fm_job *job, const fm_probe_info *probe, struct fm_staged
     }
 }
 
+static int staged_is_layer(const struct fm_staged *ready)
+{
+    char type[64];
+    char label[128];
+    char force[32];
+
+    type[0] = '\0';
+    label[0] = '\0';
+    if (ready->force[0]) {
+        canonical_type(ready->force, force, sizeof force);
+        return type_is_layer(force);
+    }
+    if (type_is_layer(ready->hint))
+        return 1;
+    if (fm_blkid_type(ready->dev, type, sizeof type, label, sizeof label) == 0 && type_is_layer(type))
+        return 1;
+    return 0;
+}
+
 static void finish_staged(fm_job *job, struct fm_staged *ready, int nready)
 {
     int i;
+    /* Rebuild LVM and RAID, and decrypt LUKS and BitLocker, before ordinary partitions. */
     for (i = 0; i < nready; i++) {
+        ready[i].layer = staged_is_layer(&ready[i]);
+        if (!ready[i].layer)
+            continue;
         snprintf(job->image_md5, sizeof job->image_md5, "%s", ready[i].md5);
         snprintf(job->force_type, sizeof job->force_type, "%s", ready[i].force);
         handle_volume(job, ready[i].dev, ready[i].partno, ready[i].name, 0, ready[i].hint);
     }
-    for (i = 0; i < 4; i++) {
-        int want = job->want_ldm;
-        int queued = job->nraid;
-        int lvm = job->nlvm;
-        if (!want && queued <= 0 && lvm <= 0)
-            break;
-        if (want)
-            assemble_ldm(job);
-        if (job->nraid > 0)
-            assemble_raids(job);
-        if (job->nlvm > 0)
-            activate_lvms(job);
+    assemble_layers(job);
+    for (i = 0; i < nready; i++) {
+        if (ready[i].layer)
+            continue;
+        snprintf(job->image_md5, sizeof job->image_md5, "%s", ready[i].md5);
+        snprintf(job->force_type, sizeof job->force_type, "%s", ready[i].force);
+        handle_volume(job, ready[i].dev, ready[i].partno, ready[i].name, 0, ready[i].hint);
     }
+    assemble_layers(job);
 }
 
 int fm_mount(const char *source, const char *mountpoint, const fm_mount_opts *opt, fm_mount_report *rep,
@@ -3917,13 +3746,13 @@ int fm_mount(const char *source, const char *mountpoint, const fm_mount_opts *op
     if (!opt)
         opt = &default_opt;
     if (opt->nregions > 0 && opt->only_count > 0) {
-        snprintf(err, errlen, "use either -p/--part or --offset");
+        snprintf(err, errlen, "use -p/--part");
         return -1;
     }
     if (rep)
         memset(rep, 0, sizeof *rep);
     if (!fm_is_root()) {
-        snprintf(err, errlen, "mounting needs root (loop devices and mount)");
+        snprintf(err, errlen, "mounting needs root");
         return -1;
     }
     if (fm_realpath(source, resolved_src, sizeof resolved_src) != 0) {
@@ -4219,7 +4048,7 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
     if (!opt)
         opt = &default_opt;
     if (opt->nregions > 0 && opt->only_count > 0) {
-        snprintf(err, errlen, "use either -p/--part or --offset");
+        snprintf(err, errlen, "use -p/--part");
         return -1;
     }
     if (rep)
@@ -4233,7 +4062,7 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
         return -1;
     }
     if (!fm_is_root()) {
-        snprintf(err, errlen, "mounting needs root (loop devices and mount)");
+        snprintf(err, errlen, "mounting needs root");
         return -1;
     }
     if (resolve_mount_parent(mountpoint, opt->no_fuse, resolved_mp, sizeof resolved_mp, &created_parent, err, errlen) !=
@@ -4574,22 +4403,22 @@ int fm_sessions(fm_session_info *out, int max)
 
 int fm_doctor(void)
 {
-    static const char *cmds[] = {"losetup", "blkid", "mount", "umount", "fusermount3", "dmsetup",
-                                 "qemu-nbd", "cryptsetup", "lvm", "mdadm", "ldmtool", "dislocker",
-                                 "affuse", "bsdtar", "7z", "unrar", "bzip2", "xz", "zstd", "lz4", NULL};
+    static const char *cmds[] = {NULL};
     static const char *readers[] = {"ext2", "ext3", "ext4", "ntfs", "apfs", "vfat", "exfat",
                                     "iso9660", "xfs", "f2fs", "jfs", "squashfs", "minix",
-                                    "btrfs", "zfs", NULL};
+                                    "btrfs", "zfs", "hfsplus", "udf", "ufs", "reiserfs", "nilfs2",
+                                    "bitlocker", NULL};
     int i;
 
     printf("fallbackmounter %s\n", FM_VERSION);
-    printf("privileges: %s\n", fm_is_root() ? "root" : "user (mount, export, and unmount use sudo)");
+    printf("privileges: %s\n", fm_is_root() ? "root" : "user (mount, export, and unmount need root)");
     printf("/dev/fuse: %s\n", access("/dev/fuse", R_OK | W_OK) == 0 ? "usable" : "not usable");
-    printf("commands:\n");
-    for (i = 0; cmds[i]; i++)
-        printf("  %-14s %s\n", cmds[i], fm_have_cmd(cmds[i]) ? "found" : "missing");
+    printf("/sys/block/nbd0: %s\n", access("/sys/block/nbd0/size", F_OK) == 0 ? "present" : "missing");
+    printf("device-mapper: %s\n", access("/dev/mapper/control", F_OK) == 0 ? "usable" : "created when mounting");
+    (void)cmds;
     printf("in-tree filesystem readers:\n");
     for (i = 0; readers[i]; i++)
-        printf("  %-14s %s\n", readers[i], fm_volfs_supports(readers[i]) ? "yes" : "no");
+        printf("  %-14s %s\n", readers[i],
+               strcmp(readers[i], "bitlocker") == 0 ? "yes" : (fm_volfs_supports(readers[i]) ? "yes" : "no"));
     return 0;
 }

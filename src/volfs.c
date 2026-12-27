@@ -159,6 +159,61 @@ int fm_xfs_pread(void *priv, uint64_t fh, void *buf, size_t n, off_t off);
 void fm_xfs_release(void *priv, uint64_t fh);
 void fm_xfs_meta(void *priv, const char *path, FILE *fp);
 
+const char **fm_hfs_names(void);
+void *fm_hfs_open(const char *dev, char *err, size_t errlen);
+void fm_hfs_close(void *priv);
+int fm_hfs_getattr(void *priv, const char *path, struct stat *st);
+int fm_hfs_readdir(void *priv, const char *path, int (*cb)(void *, const char *), void *user);
+int fm_hfs_readlink(void *priv, const char *path, char *buf, size_t buflen);
+int fm_hfs_open_file(void *priv, const char *path, uint64_t *fh);
+int fm_hfs_pread(void *priv, uint64_t fh, void *buf, size_t n, off_t off);
+void fm_hfs_release(void *priv, uint64_t fh);
+void fm_hfs_meta(void *priv, const char *path, FILE *fp);
+
+const char **fm_udf_names(void);
+void *fm_udf_open(const char *dev, char *err, size_t errlen);
+void fm_udf_close(void *priv);
+int fm_udf_getattr(void *priv, const char *path, struct stat *st);
+int fm_udf_readdir(void *priv, const char *path, int (*cb)(void *, const char *), void *user);
+int fm_udf_readlink(void *priv, const char *path, char *buf, size_t buflen);
+int fm_udf_open_file(void *priv, const char *path, uint64_t *fh);
+int fm_udf_pread(void *priv, uint64_t fh, void *buf, size_t n, off_t off);
+void fm_udf_release(void *priv, uint64_t fh);
+void fm_udf_meta(void *priv, const char *path, FILE *fp);
+
+const char **fm_ufs_names(void);
+void *fm_ufs_open(const char *dev, char *err, size_t errlen);
+void fm_ufs_close(void *priv);
+int fm_ufs_getattr(void *priv, const char *path, struct stat *st);
+int fm_ufs_readdir(void *priv, const char *path, int (*cb)(void *, const char *), void *user);
+int fm_ufs_readlink(void *priv, const char *path, char *buf, size_t buflen);
+int fm_ufs_open_file(void *priv, const char *path, uint64_t *fh);
+int fm_ufs_pread(void *priv, uint64_t fh, void *buf, size_t n, off_t off);
+void fm_ufs_release(void *priv, uint64_t fh);
+void fm_ufs_meta(void *priv, const char *path, FILE *fp);
+
+const char **fm_reiser_names(void);
+void *fm_reiser_open(const char *dev, char *err, size_t errlen);
+void fm_reiser_close(void *priv);
+int fm_reiser_getattr(void *priv, const char *path, struct stat *st);
+int fm_reiser_readdir(void *priv, const char *path, int (*cb)(void *, const char *), void *user);
+int fm_reiser_readlink(void *priv, const char *path, char *buf, size_t buflen);
+int fm_reiser_open_file(void *priv, const char *path, uint64_t *fh);
+int fm_reiser_pread(void *priv, uint64_t fh, void *buf, size_t n, off_t off);
+void fm_reiser_release(void *priv, uint64_t fh);
+void fm_reiser_meta(void *priv, const char *path, FILE *fp);
+
+const char **fm_nilfs_names(void);
+void *fm_nilfs_open(const char *dev, char *err, size_t errlen);
+void fm_nilfs_close(void *priv);
+int fm_nilfs_getattr(void *priv, const char *path, struct stat *st);
+int fm_nilfs_readdir(void *priv, const char *path, int (*cb)(void *, const char *), void *user);
+int fm_nilfs_readlink(void *priv, const char *path, char *buf, size_t buflen);
+int fm_nilfs_open_file(void *priv, const char *path, uint64_t *fh);
+int fm_nilfs_pread(void *priv, uint64_t fh, void *buf, size_t n, off_t off);
+void fm_nilfs_release(void *priv, uint64_t fh);
+void fm_nilfs_meta(void *priv, const char *path, FILE *fp);
+
 const char **fm_apfs_names(void);
 void *fm_apfs_open(const char *dev, char *err, size_t errlen);
 void *fm_apfs_open_named(const char *dev, const char *view, char *err, size_t errlen);
@@ -190,7 +245,8 @@ int fm_volfs_supports(const char *fstype)
            listed(fm_exfat_names(), fstype) || listed(fm_iso_names(), fstype) || listed(fm_zfs_names(), fstype) ||
            listed(fm_btrfs_names(), fstype) || listed(fm_xfs_names(), fstype) || listed(fm_f2fs_names(), fstype) ||
            listed(fm_minix_names(), fstype) || listed(fm_jfs_names(), fstype) || listed(fm_squash_names(), fstype) ||
-           listed(fm_apfs_names(), fstype);
+           listed(fm_apfs_names(), fstype) || listed(fm_hfs_names(), fstype) || listed(fm_udf_names(), fstype) ||
+           listed(fm_ufs_names(), fstype) || listed(fm_reiser_names(), fstype) || listed(fm_nilfs_names(), fstype);
 }
 
 static void bind_ext(fm_volfs *fs)
@@ -325,6 +381,66 @@ static void bind_apfs(fm_volfs *fs)
     fs->meta = fm_apfs_meta;
 }
 
+static void bind_hfs(fm_volfs *fs)
+{
+    fs->close = fm_hfs_close;
+    fs->getattr = fm_hfs_getattr;
+    fs->readdir = fm_hfs_readdir;
+    fs->readlink = fm_hfs_readlink;
+    fs->open_file = fm_hfs_open_file;
+    fs->pread = fm_hfs_pread;
+    fs->release = fm_hfs_release;
+    fs->meta = fm_hfs_meta;
+}
+
+static void bind_udf(fm_volfs *fs)
+{
+    fs->close = fm_udf_close;
+    fs->getattr = fm_udf_getattr;
+    fs->readdir = fm_udf_readdir;
+    fs->readlink = fm_udf_readlink;
+    fs->open_file = fm_udf_open_file;
+    fs->pread = fm_udf_pread;
+    fs->release = fm_udf_release;
+    fs->meta = fm_udf_meta;
+}
+
+static void bind_ufs(fm_volfs *fs)
+{
+    fs->close = fm_ufs_close;
+    fs->getattr = fm_ufs_getattr;
+    fs->readdir = fm_ufs_readdir;
+    fs->readlink = fm_ufs_readlink;
+    fs->open_file = fm_ufs_open_file;
+    fs->pread = fm_ufs_pread;
+    fs->release = fm_ufs_release;
+    fs->meta = fm_ufs_meta;
+}
+
+static void bind_reiser(fm_volfs *fs)
+{
+    fs->close = fm_reiser_close;
+    fs->getattr = fm_reiser_getattr;
+    fs->readdir = fm_reiser_readdir;
+    fs->readlink = fm_reiser_readlink;
+    fs->open_file = fm_reiser_open_file;
+    fs->pread = fm_reiser_pread;
+    fs->release = fm_reiser_release;
+    fs->meta = fm_reiser_meta;
+}
+
+static void bind_nilfs(fm_volfs *fs)
+{
+    fs->close = fm_nilfs_close;
+    fs->getattr = fm_nilfs_getattr;
+    fs->readdir = fm_nilfs_readdir;
+    fs->readlink = fm_nilfs_readlink;
+    fs->open_file = fm_nilfs_open_file;
+    fs->pread = fm_nilfs_pread;
+    fs->release = fm_nilfs_release;
+    fs->meta = fm_nilfs_meta;
+}
+
 static void bind_xfs(fm_volfs *fs)
 {
     fs->close = fm_xfs_close;
@@ -415,6 +531,21 @@ int fm_volfs_open(const char *fstype, const char *dev, fm_volfs **out, char *err
     } else if (listed(fm_apfs_names(), fstype)) {
         fs->priv = view && view[0] ? fm_apfs_open_named(path, view, err, errlen) : fm_apfs_open(path, err, errlen);
         bind_apfs(fs);
+    } else if (listed(fm_hfs_names(), fstype)) {
+        fs->priv = fm_hfs_open(path, err, errlen);
+        bind_hfs(fs);
+    } else if (listed(fm_udf_names(), fstype)) {
+        fs->priv = fm_udf_open(path, err, errlen);
+        bind_udf(fs);
+    } else if (listed(fm_ufs_names(), fstype)) {
+        fs->priv = fm_ufs_open(path, err, errlen);
+        bind_ufs(fs);
+    } else if (listed(fm_reiser_names(), fstype)) {
+        fs->priv = fm_reiser_open(path, err, errlen);
+        bind_reiser(fs);
+    } else if (listed(fm_nilfs_names(), fstype)) {
+        fs->priv = fm_nilfs_open(path, err, errlen);
+        bind_nilfs(fs);
     } else {
         snprintf(err, errlen, "no userspace filesystem reader");
         free(fs);
