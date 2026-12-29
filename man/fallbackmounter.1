@@ -89,6 +89,7 @@ volumes are mounted under
 .nf
 /run/media/<name>p1
 /run/media/<name>p2
+/run/media/<name>.raw
 /run/media/<name>_info.txt
 /run/media/<name>_info.json
 .fi
@@ -97,7 +98,9 @@ With
 .IR directory ,
 the same names are created under that directory.
 .I name
-is the file name without the suffix.
+is the file name. An EWF suffix such as
+.B .E01
+is removed.
 .I directory
 is used when the last argument is an empty directory. Missing parent
 directories are created.
@@ -128,6 +131,12 @@ Windows dynamic disk volume
 .I p1v1
 extra APFS volume, btrfs subvolume, or ZFS dataset
 .TP
+.I p1\-lv
+LVM logical volume
+.IR lv
+on
+.IR p1
+.TP
 .I o1
 offset range that does not start on a partition
 .SH EXPORT
@@ -135,20 +144,24 @@ offset range that does not start on a partition
 is created if needed and must be empty.
 .PP
 .nf
-target/MD5_content_p1
-target/MD5_meta_p1
-target/MD5_info.txt
-target/MD5_info.json
+target/<md5>_content_p1
+target/<md5>_meta_p1
+target/<md5>_info.txt
+target/<md5>_info.json
 .fi
 .PP
-The MD5 comes from the EWF metadata. A volume that spans images uses
-.IR span .
-Shadow copies are
-.IR MD5_content_p1s1 .
-Carving is on by default and writes
-.I MD5_content_carved
+.I md5
+is the EWF metadata MD5. When that MD5 is absent, it is the source MD5.
+A volume that spans images uses
+.I span_content_md0
 and
-.IR MD5_content_p1_carved .
+.IR span_meta_md0 .
+Shadow copies are
+.IR <md5>_content_p1s1 .
+Carving is on by default and writes
+.I <md5>_content_carved
+and
+.IR <md5>_content_p1_carved .
 An archive or virtual disk found in a copied volume is opened beside that
 file as
 .IR name.content .
@@ -262,6 +275,9 @@ ext2, ext3, ext4, NTFS, APFS, FAT, exFAT, ISO 9660, XFS, F2FS, JFS,
 SquashFS, Minix, btrfs, ZFS, HFS, HFS+, HFSX, UDF, UFS, ReiserFS, and
 NILFS2. ReFS is identified and left unmounted.
 .SH FILES
+.TP
+.I <name>.raw
+Reconstructed source published beside the volume mounts.
 .TP
 .I /run/fallbackmounter/
 Session state. Removed by

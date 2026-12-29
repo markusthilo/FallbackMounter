@@ -70,6 +70,8 @@ if [[ "$upstream" == *_* ]]; then
 	rest=${upstream#*_}
 	rest=${rest//-/.}
 	DEBVER="${upstream%%_*}+${rest}-1"
+elif [[ "$upstream" == *-* ]]; then
+	DEBVER="${upstream//-/~}-1"
 else
 	DEBVER="${upstream}-1"
 fi

@@ -2302,6 +2302,7 @@ static void help_screen(void)
     draw_text(" Each partition is mounted read-only on its own mount point.", 0, NULL);
     draw_text(" fallbackmounter mount IMAGE uses /run/media/<name>p1, p2, ...", 0, NULL);
     draw_text(" fallbackmounter mount IMAGE DIR uses DIR/<name>p1, DIR/<name>p2, ...", 0, NULL);
+    draw_text(" Beside those mounts: <name>.raw, <name>_info.txt, <name>_info.json.", 0, NULL);
     draw_text(" fallbackmounter mount -p p1,ntfs IMAGE mounts that partition as NTFS.", 0, NULL);
     draw_text(" fallbackmounter mount -p p1,auto IMAGE mounts only that partition.", 0, NULL);
     draw_text(" fallbackmounter mount -m IMAGE IMAGE mounts several images as one session.", 0, NULL);
@@ -2314,7 +2315,7 @@ static void help_screen(void)
     draw_text(" The volume mounts exist only while the image is mounted.", 0, NULL);
     draw_text(" umount removes those mounts.", 0, NULL);
     draw_text(" Mount, export, and unmount need root.", 0, NULL);
-    draw_text(" export IMAGE... TARGETDIR copies volumes into MD5_content_p1 and MD5_meta_p1.", 0, NULL);
+    draw_text(" export IMAGE... TARGETDIR copies volumes into <md5>_content_p1 and <md5>_meta_p1.", 0, NULL);
     draw_text(" Archives and virtual disks in that copy are opened beside the file as NAME.content.", 0, NULL);
     draw_text(" File metadata includes the original path, type, MD5, and SHA1.", 0, NULL);
     draw_text(" Export carves the image, each partition, and unknown container files.", 0, NULL);

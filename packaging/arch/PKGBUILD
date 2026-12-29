@@ -4,7 +4,7 @@
 # Dry run: ./packaging/arch/push-aur.sh --dry-run
 
 pkgname=fallbackmounter-git
-pkgver=0.1.0.r1.g5ed1200
+pkgver=0.2.0.alpha.r5.g6c652e4
 pkgrel=1
 pkgdesc='Read-only mounter for raw disks, block devices, and forensic images'
 arch=('x86_64')
