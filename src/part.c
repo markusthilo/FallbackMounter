@@ -630,7 +630,7 @@ static int bitlocker_metadata(fm_part *part, const uint8_t *block, size_t len)
     msize = fm_le32(block + 64);
     if (msize < 112 || msize > len)
         return 0;
-    method = fm_le32(block + 64 + 36);
+    method = fm_le16(block + 64 + 36);
     pos = 112;
     while (pos + 8 <= msize) {
         unsigned esize = fm_le16(block + pos);
@@ -877,6 +877,146 @@ static void fill_detail(fm_read_fn rd, void *ctx, fm_part *part)
         detail_set(part, "minix");
 }
 
+/* Two-byte signatures turn up by chance in encrypted or compressed data: a scan in 512-byte
+   steps over 100 MiB of random bytes meets each of them several times. The rest of the
+   superblock has to make sense as well before a volume is reported. */
+static int ext_sb_ok(const uint8_t *sb, size_t n)
+{
+    uint32_t log;
+    uint32_t bsize;
+    uint32_t bpg;
+    uint32_t ipg;
+
+    if (n < 100 || fm_le16(sb + 56) != 0xef53)
+        return 0;
+    log = fm_le32(sb + 24);
+    if (log > 6)
+        return 0;
+    bsize = 1024u << log;
+    bpg = fm_le32(sb + 32);
+    ipg = fm_le32(sb + 40);
+    if (fm_le32(sb) == 0 || bpg == 0 || ipg == 0 || ipg > 8u * bsize)
+        return 0;
+    if (!(fm_le32(sb + 96) & 0x200u) && bpg > 8u * bsize) /* only bigalloc has larger groups */
+        return 0;
+    if (fm_le32(sb + 20) > 1)   /* first data block */
+        return 0;
+    if (fm_le16(sb + 58) > 0x3f || fm_le16(sb + 60) > 3) /* state, behaviour on errors */
+        return 0;
+    if (fm_le32(sb + 72) > 4 || fm_le32(sb + 76) > 1)    /* creator OS, revision */
+        return 0;
+    return 1;
+}
+
+static const char *ext_kind(const uint8_t *sb)
+{
+    uint32_t incompat = fm_le32(sb + 96);
+    uint32_t compat = fm_le32(sb + 92);
+    if (incompat & (0x40u | 0x80u | 0x200u))
+        return "ext4";
+    if (compat & 0x4u)
+        return "ext3";
+    return "ext2";
+}
+
+static int hfs_sb_ok(const uint8_t *p, size_t n)
+{
+    if (n < 48)
+        return 0;
+    if (p[0] == 'H' && (p[1] == '+' || p[1] == 'X')) {
+        uint32_t bsize = fm_be32(p + 40);
+        if (fm_be16(p + 2) != (p[1] == '+' ? 4 : 5))
+            return 0;
+        return bsize >= 512 && (bsize & (bsize - 1)) == 0 && fm_be32(p + 44) != 0;
+    }
+    if (p[0] == 'B' && p[1] == 'D') {
+        uint32_t bsize = fm_be32(p + 20);
+        /* the volume bitmap of classic HFS always starts in block 3 */
+        return fm_be16(p + 14) == 3 && bsize != 0 && bsize % 512 == 0 && fm_be16(p + 18) != 0;
+    }
+    return 0;
+}
+
+static int nilfs_sb_ok(const uint8_t *p, size_t n)
+{
+    if (n < 52 || fm_le16(p + 6) != 0x3434)
+        return 0;
+    return fm_le32(p) == 2 && fm_le16(p + 8) >= 64 && fm_le16(p + 8) <= 1024 && fm_le32(p + 20) <= 6 &&
+           fm_le64(p + 24) != 0 && fm_le32(p + 48) >= 16;
+}
+
+static int minix_sb_ok(const uint8_t *p, size_t n)
+{
+    uint16_t ninodes, nzones, imap, zmap, first, magic;
+    uint32_t meta;
+
+    if (n < 20)
+        return 0;
+    magic = fm_le16(p + 16);
+    if (magic != 0x137f && magic != 0x138f)
+        return 0;
+    ninodes = fm_le16(p);
+    nzones = fm_le16(p + 2);
+    imap = fm_le16(p + 4);
+    zmap = fm_le16(p + 6);
+    first = fm_le16(p + 8);
+    if (!ninodes || !imap || imap > 9 || !zmap || zmap > 9 || fm_le16(p + 10) != 0 || fm_le16(p + 18) > 3)
+        return 0;
+    meta = 2u + imap + zmap;
+    return first > meta && first <= meta + (ninodes + 31u) / 32u + 1u && nzones > first;
+}
+
+/* Is buf, read from byte offset off of a device, an md superblock that belongs there?
+   Version 1 records its own position, which keeps the superblock of a nested or neighbouring
+   device from being taken for this one. tail selects the version 0.90 form (end of device,
+   native byte order of the machine that wrote it). */
+static int md_sb_here(const uint8_t *buf, uint64_t off, int tail)
+{
+    if (tail)
+        return (fm_le32(buf) == 0xa92b4efcu && fm_le32(buf + 4) == 0) ||
+               (fm_be32(buf) == 0xa92b4efcu && fm_be32(buf + 4) == 0);
+    return fm_le32(buf) == 0xa92b4efcu && fm_le32(buf + 4) == 1 && fm_le64(buf + 144) * 512ull == off;
+}
+
+/* md superblock offsets to try on a device of the given size: 1.1, 1.2, 1.0, 0.90. */
+static int md_sb_places(uint64_t span, uint64_t off[4], int tail[4])
+{
+    int n = 0;
+    if (span >= 4096) {
+        off[n] = 0;
+        tail[n++] = 0;
+    }
+    if (span >= 8192) {
+        off[n] = 4096;
+        tail[n++] = 0;
+    }
+    if (span >= 16 * 512) {
+        off[n] = ((span / 512 - 16) & ~7ull) * 512ull;
+        tail[n++] = 0;
+    }
+    if (span >= 128 * 1024) {
+        off[n] = (span & ~((uint64_t)65536 - 1)) - 65536;
+        tail[n++] = 1;
+    }
+    return n;
+}
+
+static int md_member_rd(fm_read_fn rd, void *ctx, uint64_t base, uint64_t span)
+{
+    uint64_t off[4];
+    int tail[4];
+    int n = md_sb_places(span, off, tail);
+    int i;
+    for (i = 0; i < n; i++) {
+        uint8_t sb[152];
+        if (off[i] + sizeof sb > span)
+            continue;
+        if (read_exact(rd, ctx, sb, sizeof sb, base + off[i]) == 0 && md_sb_here(sb, off[i], tail[i]))
+            return 1;
+    }
+    return 0;
+}
+
 static int bitlocker_to_go(fm_read_fn rd, void *ctx, const fm_part *part, const uint8_t *boot)
 {
     uint64_t offs[3];
@@ -922,41 +1062,17 @@ static void probe_origin(fm_read_fn rd, void *ctx, fm_part *part)
             guess = "BitLocker";
             break;
         }
-        if (fm_le32(b) == 0xa92b4efcu && fm_le32(b + 4) == 1) {
+        /* md before LVM: with metadata 0.90 or 1.0 the superblock sits at the end and the start
+           of the member is the start of the array, so an array that carries LVM shows the LVM
+           label at the start of every member. It is an array member all the same. */
+        if (md_member_rd(rd, ctx, off, vol_span(part))) {
             guess = "linux_raid_member";
             break;
-        }
-        if (vol_span(part) >= 4096 + 8) {
-            uint8_t sb[8];
-            if (read_exact(rd, ctx, sb, sizeof sb, off + 4096) == 0 && fm_le32(sb) == 0xa92b4efcu &&
-                fm_le32(sb + 4) == 1) {
-                guess = "linux_raid_member";
-                break;
-            }
         }
         if (vol_span(part) > 512 + 8 && read_exact(rd, ctx, page, 600, off + 512) == 0 &&
             memcmp(page, "LABELONE", 8) == 0 && memcmp(page + 24, "LVM2 001", 8) == 0) {
             guess = "LVM2_member";
             break;
-        }
-        if (vol_span(part) >= 16 * 512) {
-            uint8_t sb[8];
-            uint64_t sectors = vol_span(part) / 512;
-            uint64_t sb_off = ((sectors - 16) & ~7ull) * 512ull;
-            if (read_exact(rd, ctx, sb, sizeof sb, off + sb_off) == 0 && fm_le32(sb) == 0xa92b4efcu &&
-                fm_le32(sb + 4) == 1) {
-                guess = "linux_raid_member";
-                break;
-            }
-        }
-        if (vol_span(part) >= 128 * 1024) {
-            uint8_t sb[8];
-            uint64_t sb_off = (vol_span(part) & ~((uint64_t)65536 - 1)) - 65536;
-            if (read_exact(rd, ctx, sb, sizeof sb, off + sb_off) == 0 && fm_le32(sb) == 0xa92b4efcu &&
-                fm_le32(sb + 4) == 0) {
-                guess = "linux_raid_member";
-                break;
-            }
         }
         if (vol_span(part) >= 1024) {
             uint8_t tail[512];
@@ -1005,19 +1121,11 @@ static void probe_origin(fm_read_fn rd, void *ctx, fm_part *part)
             break;
         }
         if (read_exact(rd, ctx, page, 1024, off + 1024) == 0) {
-            if (fm_le16(page + 56) == 0xef53) {
-                uint32_t incompat = fm_le32(page + 96);
-                uint32_t compat = fm_le32(page + 92);
-                if (incompat & (0x40u | 0x80u | 0x200u))
-                    guess = "ext4";
-                else if (compat & 0x4u)
-                    guess = "ext3";
-                else
-                    guess = "ext2";
+            if (ext_sb_ok(page, 1024)) {
+                guess = ext_kind(page);
                 break;
             }
-            if ((page[0] == 'H' && (page[1] == '+' || page[1] == 'X')) ||
-                (page[0] == 'B' && page[1] == 'D')) {
+            if (hfs_sb_ok(page, 1024)) {
                 guess = "hfsplus";
                 break;
             }
@@ -1025,7 +1133,7 @@ static void probe_origin(fm_read_fn rd, void *ctx, fm_part *part)
                 guess = "f2fs";
                 break;
             }
-            if (fm_le16(page + 6) == 0x3434) {
+            if (nilfs_sb_ok(page, 1024)) {
                 guess = "nilfs2";
                 break;
             }
@@ -1052,14 +1160,11 @@ static void probe_origin(fm_read_fn rd, void *ctx, fm_part *part)
                 break;
             }
         }
-        if (vol_span(part) > 0x410 + 2) {
-            uint8_t mx[2];
-            if (read_exact(rd, ctx, mx, 2, off + 0x410) == 0) {
-                uint16_t magic = fm_le16(mx);
-                if (magic == 0x137f || magic == 0x138f) {
-                    guess = "minix";
-                    break;
-                }
+        if (vol_span(part) > 0x400 + 20) {
+            uint8_t mx[20];
+            if (read_exact(rd, ctx, mx, sizeof mx, off + 0x400) == 0 && minix_sb_ok(mx, sizeof mx)) {
+                guess = "minix";
+                break;
             }
         }
         if (vol_span(part) > 8192 + 1372 + 4) {
@@ -1138,29 +1243,19 @@ static const char *header_magic(const uint8_t *p, size_t n)
         return "vfat";
     if (n >= 36 && memcmp(p + 32, "NXSB", 4) == 0)
         return "apfs";
-    if (n >= 8 && fm_le32(p) == 0xa92b4efcu && fm_le32(p + 4) == 1)
+    if (n >= 152 && md_sb_here(p, 0, 0))
         return "linux_raid_member";
-    if (n >= 0x412) {
-        uint16_t magic = fm_le16(p + 0x410);
-        if (magic == 0x137f || magic == 0x138f)
-            return "minix";
-    }
+    if (n >= 0x400 + 20 && minix_sb_ok(p + 0x400, n - 0x400))
+        return "minix";
     if (n >= 512 + 32 && memcmp(p + 512, "LABELONE", 8) == 0 && memcmp(p + 536, "LVM2 001", 8) == 0)
         return "LVM2_member";
-    if (n >= 1024 + 100 && fm_le16(p + 1024 + 56) == 0xef53) {
-        uint32_t incompat = fm_le32(p + 1024 + 96);
-        uint32_t compat = fm_le32(p + 1024 + 92);
-        if (incompat & (0x40u | 0x80u | 0x200u))
-            return "ext4";
-        if (compat & 0x4u)
-            return "ext3";
-        return "ext2";
-    }
-    if (n >= 1026 && ((p[1024] == 'H' && (p[1025] == '+' || p[1025] == 'X')) || (p[1024] == 'B' && p[1025] == 'D')))
+    if (n >= 1024 + 100 && ext_sb_ok(p + 1024, n - 1024))
+        return ext_kind(p + 1024);
+    if (n >= 1024 + 48 && hfs_sb_ok(p + 1024, n - 1024))
         return "hfsplus";
     if (n >= 1028 && fm_le32(p + 1024) == 0xf2f52010u)
         return "f2fs";
-    if (n >= 1032 && fm_le16(p + 1024 + 6) == 0x3434)
+    if (n >= 1024 + 52 && nilfs_sb_ok(p + 1024, n - 1024))
         return "nilfs2";
     if (n >= 0x8004 && memcmp(p + 0x8000, "JFS1", 4) == 0)
         return "jfs";
@@ -1173,7 +1268,7 @@ static const char *header_magic(const uint8_t *p, size_t n)
         return "iso9660";
     if (n >= 32774 && memcmp(p + 32769, "BEA01", 5) == 0)
         return "udf";
-    if (n >= 4104 && fm_le32(p + 4096) == 0xa92b4efcu && fm_le32(p + 4100) == 1)
+    if (n >= 4096 + 152 && md_sb_here(p + 4096, 4096, 0))
         return "linux_raid_member";
     if (n >= 4096 && (memcmp(p + 4086, "SWAPSPACE2", 10) == 0 || memcmp(p + 4086, "SWAP-SPACE", 10) == 0))
         return "swap";
@@ -1726,6 +1821,8 @@ static int parse_gpt_at(fm_read_fn rd, void *ctx, uint64_t size, uint64_t header
     entsz = fm_le32(hdr + 84);
     if (current == 0 || entsz < 128 || entsz > 512 || count == 0 || count > 256)
         return 0;
+    if (current > (uint64_t)INT64_MAX / 512 || entry_lba > (uint64_t)INT64_MAX / 512)
+        return 0;
     bias = (int64_t)header_off - (int64_t)current * 512;
     if (bias != 0 && current != 1)
         return 0;
@@ -1760,8 +1857,15 @@ static int parse_gpt_at(fm_read_fn rd, void *ctx, uint64_t size, uint64_t header
         end_lba = fm_le64(e + 40);
         if (end_lba < start_lba)
             continue;
+        if (start_lba > (uint64_t)INT64_MAX / 512)
+            continue;
         start = (int64_t)start_lba * 512 + bias;
-        span = (end_lba - start_lba + 1) * 512;
+        {
+            uint64_t span_lba = end_lba - start_lba + 1;
+            if (span_lba > UINT64_MAX / 512)
+                continue;
+            span = span_lba * 512;
+        }
         if (start < 0 || (uint64_t)start >= size || span > size - (uint64_t)start)
             continue;
         guid_hex(e, hex);
@@ -1900,14 +2004,15 @@ static void apply_guess_and_policy(fm_read_fn rd, void *ctx, fm_part_table *t)
     }
 }
 
-static int range_taken(const fm_part_table *t, uint64_t start, uint64_t size)
+/* skip is the index of an entry that stands for the whole disk and takes nothing, or -1. */
+static int range_taken(const fm_part_table *t, uint64_t start, uint64_t size, int skip)
 {
     int i;
     uint64_t end = start + size;
     for (i = 0; i < t->nparts; i++) {
         uint64_t ps = t->parts[i].start;
         uint64_t pe = ps + t->parts[i].size;
-        if (t->whole_disk)
+        if (i == skip)
             continue;
         if (start < pe && ps < end)
             return 1;
@@ -1925,31 +2030,84 @@ static int hit_known(const fm_part_table *t, uint64_t start)
     return 0;
 }
 
-static uint64_t guess_volume_size(const uint8_t *p, size_t n, const char *magic, uint64_t remain)
+/* How many bytes the volume of the given kind that begins at base says it occupies; 0 when
+   its own headers do not tell. The caller decides whether a size past remain is usable. */
+static uint64_t volume_extent(fm_read_fn rd, void *ctx, uint64_t base, uint64_t remain, const char *kind)
 {
-    uint64_t size = remain;
-    if (magic && strcmp(magic, "ntfs") == 0 && n >= 0x30) {
-        uint16_t bps = fm_le16(p + 0x0b);
-        uint64_t sectors = fm_le64(p + 0x28);
-        if (bps >= 512 && sectors)
-            size = sectors * bps;
-    } else if (magic && strcmp(magic, "vfat") == 0 && n >= 0x30) {
-        uint16_t bps = fm_le16(p + 0x0b);
-        uint16_t small = fm_le16(p + 0x13);
-        uint32_t large = fm_le32(p + 0x20);
+    uint8_t b[2048];
+    uint64_t size = 0;
+
+    if (!kind || remain < sizeof b || read_exact(rd, ctx, b, sizeof b, base) != 0)
+        return 0;
+    if (strcmp(kind, "ntfs") == 0) {
+        uint16_t bps = fm_le16(b + 0x0b);
+        uint64_t sectors = fm_le64(b + 0x28);
+        if (bps >= 512 && sectors && sectors < (1ull << 52))
+            size = (sectors + 1) * bps; /* the backup boot sector follows the volume */
+    } else if (strcmp(kind, "vfat") == 0) {
+        uint16_t bps = fm_le16(b + 0x0b);
+        uint16_t small = fm_le16(b + 0x13);
+        uint32_t large = fm_le32(b + 0x20);
         uint64_t sectors = small ? small : large;
         if (bps >= 512 && sectors)
             size = sectors * bps;
-    } else if (magic && (strcmp(magic, "ext2") == 0 || strcmp(magic, "ext3") == 0 || strcmp(magic, "ext4") == 0) &&
-               n >= 1024 + 8) {
-        uint32_t blocks = fm_le32(p + 1024 + 4);
-        uint32_t log = fm_le32(p + 1024 + 24);
-        if (log <= 6 && blocks)
-            size = (uint64_t)blocks << (10 + log);
+    } else if (strcmp(kind, "exfat") == 0) {
+        uint64_t sectors = fm_le64(b + 72);
+        unsigned shift = b[108];
+        if (shift >= 9 && shift <= 12 && sectors && sectors < (1ull << 50))
+            size = sectors << shift;
+    } else if (strcmp(kind, "ext2") == 0 || strcmp(kind, "ext3") == 0 || strcmp(kind, "ext4") == 0) {
+        uint64_t blocks = fm_le32(b + 1024 + 4);
+        uint32_t log = fm_le32(b + 1024 + 24);
+        if (fm_le32(b + 1024 + 96) & 0x80u) /* 64bit */
+            blocks |= (uint64_t)fm_le32(b + 1024 + 336) << 32;
+        if (log <= 6 && blocks && blocks < (1ull << 48))
+            size = blocks << (10 + log);
+    } else if (strcmp(kind, "xfs") == 0) {
+        uint32_t bsize = fm_be32(b + 4);
+        uint64_t blocks = fm_be64(b + 8);
+        if (bsize >= 512 && bsize <= 65536 && blocks && blocks < (1ull << 48))
+            size = blocks * bsize;
+    } else if (strcmp(kind, "hfsplus") == 0 && b[1024] == 'H') {
+        size = (uint64_t)fm_be32(b + 1024 + 40) * fm_be32(b + 1024 + 44);
+    } else if (strcmp(kind, "apfs") == 0) {
+        uint32_t bsize = fm_le32(b + 36);
+        uint64_t blocks = fm_le64(b + 40);
+        if (bsize >= 4096 && bsize <= 65536 && blocks && blocks < (1ull << 48))
+            size = blocks * bsize;
+    } else if (strcmp(kind, "squashfs") == 0 && memcmp(b, "hsqs", 4) == 0) {
+        size = fm_le64(b + 40);
+    } else if (strcmp(kind, "f2fs") == 0) {
+        uint32_t log = fm_le32(b + 1024 + 16);
+        uint64_t blocks = fm_le64(b + 1024 + 36);
+        if (log >= 12 && log <= 16 && blocks && blocks < (1ull << 48))
+            size = blocks << log;
+    } else if (strcmp(kind, "LVM2_member") == 0) {
+        uint32_t hdr = fm_le32(b + 512 + 20);
+        if (hdr >= 32 && hdr <= 512 - 40)
+            size = fm_le64(b + 512 + hdr + 32);
+    } else if (strcmp(kind, "linux_raid_member") == 0) {
+        uint8_t sb[152];
+        uint64_t at;
+        for (at = 0; at <= 4096 && !size; at += 4096) {
+            if (remain < at + sizeof sb || read_exact(rd, ctx, sb, sizeof sb, base + at) != 0 ||
+                !md_sb_here(sb, at, 0))
+                continue;
+            if (fm_le64(sb + 128) < (1ull << 48) && fm_le64(sb + 136) && fm_le64(sb + 136) < (1ull << 48))
+                size = (fm_le64(sb + 128) + fm_le64(sb + 136)) * 512ull;
+        }
     }
-    if (size == 0 || size > remain)
-        size = remain;
     return size;
+}
+
+/* Whether nothing but the named content can be expected behind its start: a container hides
+   what it holds, and what looks like a volume inside it is a piece of one. */
+static int is_container_kind(const char *kind)
+{
+    return strcmp(kind, "crypto_LUKS") == 0 || strcmp(kind, "BitLocker") == 0 || strcmp(kind, "LVM2_member") == 0 ||
+           strcmp(kind, "linux_raid_member") == 0 || strcmp(kind, "isw_raid_member") == 0 ||
+           strcmp(kind, "ddf_raid_member") == 0 || strcmp(kind, "zfs_member") == 0 || strcmp(kind, "LDM") == 0 ||
+           strcmp(kind, "storage_spaces") == 0 || strcmp(kind, "swap") == 0;
 }
 
 static const char *probe_lost_at(fm_read_fn rd, void *ctx, uint64_t size, uint64_t off, uint8_t *buf, size_t buflen,
@@ -1989,6 +2147,9 @@ static void scan_lost_volumes(fm_read_fn rd, void *ctx, uint64_t size, fm_part_t
 {
     uint8_t *buf;
     uint64_t off;
+    uint64_t own_start = 0;
+    uint64_t own_end = 0;
+    int whole = t->whole_disk && t->nparts == 1 ? 0 : -1;
     int next;
 
     if (step < 512)
@@ -1996,6 +2157,21 @@ static void scan_lost_volumes(fm_read_fn rd, void *ctx, uint64_t size, fm_part_t
     step &= ~511ull;
     if (step < 512)
         step = 512;
+    if (whole == 0 && t->parts[0].fs_guess[0]) {
+        /* A disk without a partition table whose content was recognised. What that content
+           occupies is not searched: a RAID member, a physical volume or an encrypted volume is
+           full of things that look like the start of a volume and are pieces of one. */
+        const fm_part *p = &t->parts[0];
+        uint64_t ext = volume_extent(rd, ctx, vol_base(p), vol_span(p), p->fs_guess);
+        if (ext > vol_span(p))
+            ext = vol_span(p);
+        if (p->data_off == 0 && (ext == 0 || is_container_kind(p->fs_guess)))
+            return;
+        if (ext == 0 && is_container_kind(p->fs_guess))
+            return;
+        own_start = p->data_off;
+        own_end = ext ? p->data_off + ext : p->data_off;
+    }
     buf = malloc(0x20008);
     if (!buf)
         return;
@@ -2015,17 +2191,19 @@ static void scan_lost_volumes(fm_read_fn rd, void *ctx, uint64_t size, fm_part_t
         const char *magic;
         size_t got = 0;
         uint64_t vsize;
-        if (hit_known(t, off) || range_taken(t, off, 512))
+        if (hit_known(t, off) || range_taken(t, off, 512, whole))
             continue;
-        if (t->whole_disk && off < FM_HEAD_SCAN)
+        if (whole == 0 && (off < FM_HEAD_SCAN || (off >= own_start && off < own_end)))
             continue;
         magic = probe_lost_at(rd, ctx, size, off, buf, 0x20008, &got);
         if (!magic)
             continue;
-        vsize = guess_volume_size(buf, got, magic, size - off);
-        if (vsize < 512)
+        vsize = volume_extent(rd, ctx, off, size - off, magic);
+        if (vsize > size - off)
             continue;
-        if (range_taken(t, off, vsize > 512 ? 512 : vsize))
+        if (vsize == 0)
+            vsize = size - off;
+        if (vsize < 512)
             continue;
         if (add_part(t, next, off, vsize, "lost volume", NULL, 0) != 0)
             break;
@@ -2085,9 +2263,18 @@ int fm_part_scan_opt(fm_read_fn rd, void *ctx, uint64_t size, fm_part_table *out
                         if (parse_apm(rd, ctx, size, out) == 1 && out->nparts > 0)
                             have_table = 1;
                         else {
+                            /* A table that is not at the start of the disk is only looked for
+                               when the disk itself is not a container: the members of an array
+                               that holds a partitioned disk carry that table at their data
+                               offset, and it describes the array, not the member. */
                             memset(out, 0, sizeof *out);
-                            if (parse_head(rd, ctx, size, out) == 1 && out->nparts > 0)
-                                have_table = 1;
+                            whole_disk(out, size);
+                            probe_origin(rd, ctx, &out->parts[0]);
+                            if (!is_container_kind(out->parts[0].fs_guess)) {
+                                memset(out, 0, sizeof *out);
+                                if (parse_head(rd, ctx, size, out) == 1 && out->nparts > 0)
+                                    have_table = 1;
+                            }
                         }
                     }
                 }
@@ -2574,12 +2761,18 @@ int fm_identify_path(const char *path, char *type, size_t typelen, char *label, 
             }
         }
     }
-    if (!guess && fm_le32(head) == 0xa92b4efcu && fm_le32(head + 4) == 1)
-        guess = "linux_raid_member";
-    if (!guess && size >= 4096 + 8) {
-        uint8_t sb[8];
-        if (identify_read(fd, sb, sizeof sb, 4096) == 0 && fm_le32(sb) == 0xa92b4efcu && fm_le32(sb + 4) == 1)
-            guess = "linux_raid_member";
+    /* md before LVM, for the reason given in probe_origin() */
+    if (!guess) {
+        uint64_t off[4];
+        int tail[4];
+        int n = md_sb_places(size, off, tail);
+        int i;
+        for (i = 0; i < n && !guess; i++) {
+            uint8_t sb[152];
+            if (off[i] + sizeof sb <= size && identify_read(fd, sb, sizeof sb, off[i]) == 0 &&
+                md_sb_here(sb, off[i], tail[i]))
+                guess = "linux_raid_member";
+        }
     }
     if (!guess && size > 512 + 32) {
         uint8_t lvm[32];
@@ -2591,19 +2784,6 @@ int fm_identify_path(const char *path, char *type, size_t typelen, char *label, 
         uint8_t ph[16];
         if (identify_read(fd, ph, 8, 6 * 512) == 0 && memcmp(ph, "PRIVHEAD", 8) == 0)
             guess = "LDM";
-    }
-    if (!guess && size >= 16 * 512) {
-        uint8_t sb[8];
-        uint64_t sectors = size / 512;
-        uint64_t sb_off = ((sectors - 16) & ~7ull) * 512ull;
-        if (identify_read(fd, sb, sizeof sb, sb_off) == 0 && fm_le32(sb) == 0xa92b4efcu && fm_le32(sb + 4) == 1)
-            guess = "linux_raid_member";
-    }
-    if (!guess && size >= 128 * 1024) {
-        uint8_t sb[8];
-        uint64_t sb_off = (size & ~((uint64_t)65536 - 1)) - 65536;
-        if (identify_read(fd, sb, sizeof sb, sb_off) == 0 && fm_le32(sb) == 0xa92b4efcu && fm_le32(sb + 4) == 0)
-            guess = "linux_raid_member";
     }
     if (!guess && size >= 512) {
         uint8_t tail[512];
@@ -2618,15 +2798,8 @@ int fm_identify_path(const char *path, char *type, size_t typelen, char *label, 
         guess = header_magic(head, sizeof head);
     if (!guess && size > 1024 + 56) {
         uint8_t sb[128];
-        if (identify_read(fd, sb, sizeof sb, 1024) == 0 && fm_le16(sb + 56) == 0xef53) {
-            uint32_t incompat = fm_le32(sb + 96);
-            uint32_t compat = fm_le32(sb + 92);
-            if (incompat & (0x40u | 0x80u | 0x200u))
-                guess = "ext4";
-            else if (compat & 0x4u)
-                guess = "ext3";
-            else
-                guess = "ext2";
+        if (identify_read(fd, sb, sizeof sb, 1024) == 0 && ext_sb_ok(sb, sizeof sb)) {
+            guess = ext_kind(sb);
             if (label && labellen)
                 copy_text(label, labellen, sb + 120, 16);
         }

@@ -14,7 +14,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#define FM_VERSION "0.2.0-alpha"
+#define FM_VERSION "0.2.0_alpha_2027-01-01"
 #define FM_PART_MAX 128
 #define FM_PATH_MAX 4096
 #define FM_ERR_MAX 768
@@ -91,6 +91,8 @@ typedef struct fm_mount_opts {
     int jobs_set;
     int no_carving;
     int carving_only;
+    const char *csv_path;
+    const char *sqlite_path;
     int scan_lost;
     uint64_t scan_step;
     int raid_level;

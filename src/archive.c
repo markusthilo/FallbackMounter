@@ -199,6 +199,7 @@ static int inflate_threads(const fm_mount_opts *opt)
     long n;
     if (opt && opt->jobs_set && opt->jobs > 0)
         return opt->jobs;
+    /* -j 0 and the default both mean one thread per processor. */
     n = sysconf(_SC_NPROCESSORS_ONLN);
     if (n < 1)
         n = 1;

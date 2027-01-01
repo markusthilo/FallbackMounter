@@ -198,8 +198,12 @@ int fm_aff_pread(fm_aff *a, void *buf, size_t n, uint64_t off)
                 return -1;
             }
             if (a->segs[found].flags & 1) {
-                if (inflate_seg(raw, a->segs[found].len, plain, a->page_size) != 0)
-                    memset(plain, 0, a->page_size);
+                if (inflate_seg(raw, a->segs[found].len, plain, a->page_size) != 0) {
+                    /* a damaged page is an error, not a page of zeros */
+                    free(raw);
+                    free(plain);
+                    return -1;
+                }
             } else if (a->segs[found].len >= a->page_size) {
                 memcpy(plain, raw, a->page_size);
             } else {

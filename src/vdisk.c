@@ -394,7 +394,9 @@ static int open_vhdx(vdisk *v, char *err, size_t errlen)
             static const uint8_t size_guid[16] = {0x24, 0x42, 0xA5, 0x2F, 0x1B, 0xCD, 0x76, 0x48,
                                                   0xB2, 0x11, 0x5D, 0xBE, 0xD8, 0x3B, 0xF4, 0xB8};
             uint32_t item_off = fm_le32(ent + 16);
-            if (memcmp(ent, file_guid, 16) == 0)
+            if (item_off > sizeof meta - 8)
+                continue;
+            if (memcmp(ent, file_guid, 16) == 0 && item_off <= sizeof meta - 4)
                 v->vhdx_block = fm_le32(meta + item_off);
             if (memcmp(ent, size_guid, 16) == 0)
                 v->size = fm_le64(meta + item_off);
@@ -601,10 +603,8 @@ static int dmg_pread(vdisk *v, void *buf, size_t n, uint64_t off)
         return 0;
     if (off + n > v->size)
         n = (size_t)(v->size - off);
-    if (pread_all(v->fd, buf, n, v->data_off + off) != 0) {
-        memset(buf, 0, n);
-        return (int)n;
-    }
+    if (pread_all(v->fd, buf, n, v->data_off + off) != 0)
+        return -1;
     return (int)n;
 }
 

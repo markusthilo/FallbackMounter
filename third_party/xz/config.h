@@ -28,7 +28,9 @@
 #define HAVE_STDLIB_H 1
 #define HAVE_SYS_PARAM_H 1
 #define HAVE_UNISTD_H 1
+#if defined(__i386__) || defined(__x86_64__)
 #define HAVE_IMMINTRIN_H 1
+#endif
 #define HAVE_USABLE_CLMUL 0
 #define ASSUME_RAM 128
 #define MYTHREAD_POSIX 1

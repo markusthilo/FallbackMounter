@@ -854,6 +854,7 @@ int fm_nbd_disconnect(const char *dev)
 
     if (!dev || !dev[0])
         return 0;
+    fm_nbd_stop_kernel_md(dev);
     fd = open(dev, O_RDWR | O_CLOEXEC);
     if (fd >= 0) {
         int rc = ioctl(fd, NBD_DISCONNECT);

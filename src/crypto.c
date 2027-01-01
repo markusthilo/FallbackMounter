@@ -537,3 +537,188 @@ int fm_aes_xts(const uint8_t *key, unsigned key_len, const uint8_t iv[16], const
         return -1;
     return 0;
 }
+
+/* ---- SHA-512, and HMAC and PBKDF2 over a hash chosen by name ---- */
+
+static const uint64_t sha512_k[80] = {
+    0x428a2f98d728ae22ull, 0x7137449123ef65cdull, 0xb5c0fbcfec4d3b2full, 0xe9b5dba58189dbbcull, 0x3956c25bf348b538ull,
+    0x59f111f1b605d019ull, 0x923f82a4af194f9bull, 0xab1c5ed5da6d8118ull, 0xd807aa98a3030242ull, 0x12835b0145706fbeull,
+    0x243185be4ee4b28cull, 0x550c7dc3d5ffb4e2ull, 0x72be5d74f27b896full, 0x80deb1fe3b1696b1ull, 0x9bdc06a725c71235ull,
+    0xc19bf174cf692694ull, 0xe49b69c19ef14ad2ull, 0xefbe4786384f25e3ull, 0x0fc19dc68b8cd5b5ull, 0x240ca1cc77ac9c65ull,
+    0x2de92c6f592b0275ull, 0x4a7484aa6ea6e483ull, 0x5cb0a9dcbd41fbd4ull, 0x76f988da831153b5ull, 0x983e5152ee66dfabull,
+    0xa831c66d2db43210ull, 0xb00327c898fb213full, 0xbf597fc7beef0ee4ull, 0xc6e00bf33da88fc2ull, 0xd5a79147930aa725ull,
+    0x06ca6351e003826full, 0x142929670a0e6e70ull, 0x27b70a8546d22ffcull, 0x2e1b21385c26c926ull, 0x4d2c6dfc5ac42aedull,
+    0x53380d139d95b3dfull, 0x650a73548baf63deull, 0x766a0abb3c77b2a8ull, 0x81c2c92e47edaee6ull, 0x92722c851482353bull,
+    0xa2bfe8a14cf10364ull, 0xa81a664bbc423001ull, 0xc24b8b70d0f89791ull, 0xc76c51a30654be30ull, 0xd192e819d6ef5218ull,
+    0xd69906245565a910ull, 0xf40e35855771202aull, 0x106aa07032bbd1b8ull, 0x19a4c116b8d2d0c8ull, 0x1e376c085141ab53ull,
+    0x2748774cdf8eeb99ull, 0x34b0bcb5e19b48a8ull, 0x391c0cb3c5c95a63ull, 0x4ed8aa4ae3418acbull, 0x5b9cca4f7763e373ull,
+    0x682e6ff3d6b2b8a3ull, 0x748f82ee5defb2fcull, 0x78a5636f43172f60ull, 0x84c87814a1f0ab72ull, 0x8cc702081a6439ecull,
+    0x90befffa23631e28ull, 0xa4506cebde82bde9ull, 0xbef9a3f7b2c67915ull, 0xc67178f2e372532bull, 0xca273eceea26619cull,
+    0xd186b8c721c0c207ull, 0xeada7dd6cde0eb1eull, 0xf57d4f7fee6ed178ull, 0x06f067aa72176fbaull, 0x0a637dc5a2c898a6ull,
+    0x113f9804bef90daeull, 0x1b710b35131c471bull, 0x28db77f523047d84ull, 0x32caab7b40c72493ull, 0x3c9ebe0a15c9bebcull,
+    0x431d67c49c100d4cull, 0x4cc5d4becb3e42b6ull, 0x597f299cfc657e2aull, 0x5fcb6fab3ad6faecull, 0x6c44198c4a475817ull
+};
+
+static uint64_t rotr64(uint64_t x, unsigned n)
+{
+    return (x >> n) | (x << (64 - n));
+}
+
+static void sha512_block(uint64_t h[8], const uint8_t *p)
+{
+    uint64_t w[80];
+    uint64_t v[8];
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        int k;
+        w[i] = 0;
+        for (k = 0; k < 8; k++)
+            w[i] = w[i] << 8 | p[i * 8 + k];
+    }
+    for (i = 16; i < 80; i++) {
+        uint64_t s0 = rotr64(w[i - 15], 1) ^ rotr64(w[i - 15], 8) ^ (w[i - 15] >> 7);
+        uint64_t s1 = rotr64(w[i - 2], 19) ^ rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    memcpy(v, h, sizeof v);
+    for (i = 0; i < 80; i++) {
+        uint64_t S1 = rotr64(v[4], 14) ^ rotr64(v[4], 18) ^ rotr64(v[4], 41);
+        uint64_t ch = (v[4] & v[5]) ^ (~v[4] & v[6]);
+        uint64_t t1 = v[7] + S1 + ch + sha512_k[i] + w[i];
+        uint64_t S0 = rotr64(v[0], 28) ^ rotr64(v[0], 34) ^ rotr64(v[0], 39);
+        uint64_t maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+        uint64_t t2 = S0 + maj;
+        v[7] = v[6];
+        v[6] = v[5];
+        v[5] = v[4];
+        v[4] = v[3] + t1;
+        v[3] = v[2];
+        v[2] = v[1];
+        v[1] = v[0];
+        v[0] = t1 + t2;
+    }
+    for (i = 0; i < 8; i++)
+        h[i] += v[i];
+}
+
+void fm_sha512(const void *data, size_t n, uint8_t out[64])
+{
+    uint64_t h[8] = {0x6a09e667f3bcc908ull, 0xbb67ae8584caa73bull, 0x3c6ef372fe94f82bull, 0xa54ff53a5f1d36f1ull,
+                     0x510e527fade682d1ull, 0x9b05688c2b3e6c1full, 0x1f83d9abfb41bd6bull, 0x5be0cd19137e2179ull};
+    const uint8_t *p = data;
+    uint8_t last[256];
+    size_t rest = n;
+    size_t pad;
+    int i;
+
+    while (rest >= 128) {
+        sha512_block(h, p);
+        p += 128;
+        rest -= 128;
+    }
+    memset(last, 0, sizeof last);
+    if (rest)
+        memcpy(last, p, rest);
+    last[rest] = 0x80;
+    pad = rest < 112 ? 128 : 256;
+    for (i = 0; i < 8; i++)
+        last[pad - 1 - i] = (uint8_t)(((uint64_t)n * 8u) >> (8 * i));
+    last[pad - 9] = (uint8_t)((uint64_t)n >> 61);
+    sha512_block(h, last);
+    if (pad == 256)
+        sha512_block(h, last + 128);
+    for (i = 0; i < 8; i++) {
+        int k;
+        for (k = 0; k < 8; k++)
+            out[i * 8 + k] = (uint8_t)(h[i] >> (56 - 8 * k));
+    }
+}
+
+/* Size of the digest of the named hash (sha1, sha256, sha512), or 0 when it is not known. */
+size_t fm_digest_size(const char *hash)
+{
+    if (!hash)
+        return 0;
+    if (strcmp(hash, "sha1") == 0)
+        return 20;
+    if (strcmp(hash, "sha256") == 0)
+        return 32;
+    if (strcmp(hash, "sha512") == 0)
+        return 64;
+    return 0;
+}
+
+int fm_digest(const char *hash, const void *data, size_t n, uint8_t *out)
+{
+    switch (fm_digest_size(hash)) {
+    case 20:
+        fm_sha1(data, n, out);
+        return 0;
+    case 32:
+        fm_sha256(data, n, out);
+        return 0;
+    case 64:
+        fm_sha512(data, n, out);
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+int fm_pbkdf2(const char *hash, const uint8_t *pass, size_t passlen, const uint8_t *salt, size_t saltlen,
+              unsigned iter, uint8_t *out, size_t outlen)
+{
+    size_t dsize = fm_digest_size(hash);
+    size_t bsize = dsize == 64 ? 128 : 64;
+    uint8_t inner[128 + 64]; /* key ^ ipad, then the message of the later rounds */
+    uint8_t outer[128 + 64];
+    uint8_t u[64];
+    uint8_t block[64];
+    uint8_t *first;
+    uint32_t counter = 1;
+    size_t produced = 0;
+    size_t i;
+    unsigned r;
+
+    if (!dsize || !out || iter == 0 || (!pass && passlen) || (!salt && saltlen))
+        return -1;
+    memset(inner, 0, bsize);
+    if (passlen > bsize)
+        fm_digest(hash, pass, passlen, inner);
+    else if (passlen)
+        memcpy(inner, pass, passlen);
+    memcpy(outer, inner, bsize);
+    for (i = 0; i < bsize; i++) {
+        inner[i] ^= 0x36;
+        outer[i] ^= 0x5c;
+    }
+    first = malloc(bsize + saltlen + 4);
+    if (!first)
+        return -1;
+    memcpy(first, inner, bsize);
+    if (saltlen)
+        memcpy(first + bsize, salt, saltlen);
+    while (produced < outlen) {
+        size_t take = outlen - produced < dsize ? outlen - produced : dsize;
+        first[bsize + saltlen] = (uint8_t)(counter >> 24);
+        first[bsize + saltlen + 1] = (uint8_t)(counter >> 16);
+        first[bsize + saltlen + 2] = (uint8_t)(counter >> 8);
+        first[bsize + saltlen + 3] = (uint8_t)counter;
+        fm_digest(hash, first, bsize + saltlen + 4, outer + bsize);
+        fm_digest(hash, outer, bsize + dsize, u);
+        memcpy(block, u, dsize);
+        for (r = 1; r < iter; r++) {
+            memcpy(inner + bsize, u, dsize);
+            fm_digest(hash, inner, bsize + dsize, outer + bsize);
+            fm_digest(hash, outer, bsize + dsize, u);
+            for (i = 0; i < dsize; i++)
+                block[i] ^= u[i];
+        }
+        memcpy(out + produced, block, take);
+        produced += take;
+        counter++;
+    }
+    free(first);
+    return 0;
+}

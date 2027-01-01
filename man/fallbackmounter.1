@@ -1,4 +1,4 @@
-.TH FALLBACKMOUNTER 1 "December 2026" "FallbackMounter 0.2.0-alpha" "User Commands"
+.TH FALLBACKMOUNTER 1 "January 2027" "FallbackMounter 0.2.0-alpha" "User Commands"
 .nf
  _____     _ _ _           _   _____             _
 |   __|___| | | |_ ___ ___| |_|     |___ _ _ ___| |_ ___ ___
@@ -32,12 +32,14 @@ fallbackmounter \- mount and export disk images read-only
 .br
 .B fallbackmounter \-\-self\-test
 .br
+.B fallbackmounter \-h
+.br
 .B fallbackmounter \-V
 .SH DESCRIPTION
 .B fallbackmounter
 opens a disk image or live disk read-only and serves each volume on its own
 path. Filesystem contents, BitLocker, LUKS, LVM, RAID, and LDM are read by
-the program.
+the program. Kernel filesystem drivers are not used.
 .PP
 With no arguments on a terminal, an interactive session starts.
 .B mount ,
@@ -73,10 +75,13 @@ line.
 List active mounts.
 .TP
 .B doctor
-Report kernel interfaces and the in-tree readers.
+Report kernel interfaces, the PRONOM signature file, and the in-tree readers.
 .TP
 .B \-\-self\-test
 Run the built-in checks.
+.TP
+.B \-h\fR, \fB\-\-help
+Print the command summary.
 .TP
 .B \-V\fR, \fB\-\-version
 Print the version.
@@ -144,27 +149,31 @@ offset range that does not start on a partition
 is created if needed and must be empty.
 .PP
 .nf
-target/<md5>_content_p1
-target/<md5>_meta_p1
+target/<image-name>/p1
 target/<md5>_info.txt
 target/<md5>_info.json
 .fi
 .PP
+Each volume is copied as the original tree.
+A name the target cannot store is rewritten.
+Mode, owner, and timestamps are applied as far as the target keeps them.
+.B \-c
+and
+.B \-s
+write the metadata.
 .I md5
 is the EWF metadata MD5. When that MD5 is absent, it is the source MD5.
-A volume that spans images uses
-.I span_content_md0
-and
-.IR span_meta_md0 .
 Shadow copies are
-.IR <md5>_content_p1s1 .
+.IR <image-name>/p1s1 .
 Carving is on by default and writes
-.I <md5>_content_carved
+.I <image-name>/carved
 and
-.IR <md5>_content_p1_carved .
-An archive or virtual disk found in a copied volume is opened beside that
-file as
-.IR name.content .
+.IR <image-name>/p1.carved .
+An archive or virtual disk found in a copied volume stays as that file
+unless
+.B \-d
+is 1 or more. Then it is opened beside the file as
+.IR name._content_ .
 .SH OPTIONS
 .TP
 .B \-m\fR, \fB\-\-multi\fR
@@ -239,6 +248,16 @@ Open this btrfs subvolume.
 .B \-\-zfs\-dataset \fINAME\fR
 Open this ZFS dataset.
 .TP
+.B \-c \fIFILE\fR, \-\-csv \fIFILE\fR
+Export only. Write paths, metadata, and MD5 and SHA1 hashes as CSV.
+Carved files are listed with type
+.IR carved .
+.TP
+.B \-s \fIFILE\fR, \-\-sqlite \fIFILE\fR
+Export only. Write paths, metadata, and MD5 and SHA1 hashes as SQLite.
+Carved files are listed with type
+.IR carved .
+.TP
 .B \-\-maxhashsize \fISIZE\fR
 Export only. Hash files up to
 .IR SIZE .
@@ -246,13 +265,16 @@ Default 1 GiB.
 .B 0
 hashes nothing.
 .TP
-.B \-\-depth \fIN\fR
-Export only. Nested archives and disks. Default 16.
-.B 0
-leaves them unopened.
+.B \-d \fIN\fR, \-\-depth \fIN\fR
+Export only. Dig into archives and image files. Default 0 leaves each
+file as it is.
+.B 1
+opens one level and writes
+.IR name._content_
+beside the file.
 .TP
-.B \-\-jobs \fIN\fR
-Export only. Worker threads.
+.B \-j \fIN\fR, \-\-jobs \fIN\fR
+Export only. Worker threads. Default 0 uses one thread per CPU core.
 .TP
 .B \-\-no\-carving
 Export only. Copy files and skip carving.
@@ -271,9 +293,64 @@ EWF, raw and split images, virtual disks, AFF, archives, compressed images,
 and live block devices. A live disk is opened read-only and the kernel
 read-only flag is set.
 .SH READERS
-ext2, ext3, ext4, NTFS, APFS, FAT, exFAT, ISO 9660, XFS, F2FS, JFS,
-SquashFS, Minix, btrfs, ZFS, HFS, HFS+, HFSX, UDF, UFS, ReiserFS, and
-NILFS2. ReFS is identified and left unmounted.
+Every served filesystem is read by this program, read-only.
+A damaged inode, directory entry, or extent is skipped.
+The FUSE mount is
+.BR ro,nosuid,nodev,noexec .
+.PP
+ext2, ext3, and ext4 read extents and classic block maps.
+NTFS reads a dirty volume without replaying
+.BR $LogFile .
+System files such as
+.B $MFT
+stay visible.
+FAT12, FAT16, FAT32, exFAT, and ISO 9660, including Joliet, are read here.
+If the first sector of an NTFS, FAT32, or exFAT volume is damaged and the
+backup boot sector is intact, that backup is used as sector 0.
+.PP
+ZFS is read from a single leaf vdev.
+Compression may be off, empty, lzjb, gzip, zle, lz4, or zstd.
+Legacy znodes and system-attribute files and directories are read,
+including fatzap directories.
+Each dataset is
+.IR p1 ,
+.IR p1v1 ,
+and so on.
+.B \-\-zfs\-dataset
+opens one dataset.
+Encrypted datasets are identified and left unmounted.
+.PP
+APFS reads every unencrypted volume in the container.
+The first is
+.IR p1 ;
+later volumes are
+.IR p1v1 .
+.B \-\-apfs\-volume
+opens one volume.
+.PP
+XFS reads short directories and extent files, including large extent counts
+and bigtime stamps.
+F2FS reads inline files and directories and direct block addresses.
+JFS reads directory B-trees, including names longer than eleven characters,
+and file extent trees.
+SquashFS reads gzip, lzma, lzo, xz, lz4, and zstd images, including extended
+inodes and a fragment tail.
+Minix reads versions 2 and 3.
+.PP
+btrfs is read from its default subvolume, including zlib, lzo, and zstd
+extents.
+Each other subvolume is
+.IR p1v1 .
+.B \-\-btrfs\-subvol
+opens one subvolume.
+.PP
+HFS, HFS+, and HFSX read the catalog B-tree and overflow extents.
+UDF reads a physical, metadata, or sparable partition.
+UFS reads UFS1 and UFS2.
+ReiserFS reads the current tree without replaying the journal.
+NILFS2 reads the last checkpoint.
+ReFS is identified and left unmounted.
+Storage Spaces pools are named and left unassembled.
 .SH FILES
 .TP
 .I <name>.raw
@@ -291,9 +368,24 @@ or
 .B \-\-signatures
 selects another copy.
 .SH DEPENDENCIES
-Compile with gcc and make. The binary carries the readers, crypto, and
-compression. Runtime needs the Linux kernel interfaces FUSE, NBD,
-device-mapper, and bind mounts.
+Compile with a C11 compiler, make, and the Linux kernel headers.
+The binary carries the readers, crypto, compression, archive, and
+SQLite support. Host programs such as cryptsetup, lvm, and qemu-nbd
+are not required.
+A static binary carries the builder's C library, so rebuild it on the
+target machine when the CPU architecture or C library differs.
+On x86_64 the default compile uses the x86-64 baseline.
+.B MARCH=native
+builds for the local CPU.
+Runtime package dependencies are empty.
+Runtime needs the Linux kernel interfaces FUSE, NBD, device-mapper,
+and bind mounts.
+Debian packages map a hyphen in the program version to
+.BR ~ ,
+so
+.B 0.2.0\-alpha
+is packaged as
+.BR 0.2.0~alpha\-1 .
 .SH LICENSE
 The program is free software under the GNU General Public License, version 2
 or later.

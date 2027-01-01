@@ -23,12 +23,14 @@ Compile fallbackmounter.
   $0 --deps     install the compiler, then compile
   $0 --pronom   download the PRONOM signature file, then compile
   $0 --test     compile, then run ./fallbackmounter --self-test
-  $0 --deb      compile, then build a Debian package into dist/
+  $0 --deb      compile, then build a Debian package into dist/ (needs dpkg-deb)
 
---deps uses pacman, apt, dnf, zypper, or apk. It installs gcc, make, and a static
-C library. The compiled binary carries zlib, crypto, compression, archive, and
+--deps uses pacman, apt, dnf, zypper, or apk. It installs a C compiler, make,
+Linux kernel headers, and a static C library when the distribution ships one.
+The compiled binary carries zlib, crypto, compression, archive, SQLite, and
 volume readers. Runtime needs the Linux kernel: FUSE, NBD, device-mapper, and
-bind mounts.
+bind mounts. Build on the machine that will run the program, or on a machine
+with the same CPU architecture and a compatible C library.
 
 --pronom saves the file published at
   $PRONOM_URL
@@ -72,14 +74,31 @@ pkg_config() {
     fi
 }
 
+compiler() {
+    if command -v gcc >/dev/null 2>&1; then
+        echo gcc
+    elif command -v cc >/dev/null 2>&1; then
+        echo cc
+    else
+        return 1
+    fi
+}
+
 missing_deps() {
     missing=0
-    if ! command -v gcc >/dev/null 2>&1; then
+    cc_bin=$(compiler) || {
         echo "missing: gcc" >&2
         missing=1
-    fi
+        cc_bin=""
+    }
     if ! command -v make >/dev/null 2>&1; then
         echo "missing: make" >&2
+        missing=1
+    fi
+    if [ -n "$cc_bin" ] && ! printf '%s\n' '#include <linux/fuse.h>' '#include <linux/nbd.h>' \
+        '#include <linux/dm-ioctl.h>' 'int main(void){return 0;}' \
+        | "$cc_bin" -x c -fsyntax-only - >/dev/null 2>&1; then
+        echo "missing: Linux kernel headers" >&2
         missing=1
     fi
     return "$missing"
@@ -147,23 +166,28 @@ install_deps() {
         { command -v pacman >/dev/null 2>&1 && ! command -v apt-get >/dev/null 2>&1 &&
           ! command -v dnf >/dev/null 2>&1; }; then
         run_root pacman -S --needed --noconfirm base-devel
+        optional_pacman gzip
     elif printf '%s' "$family" | grep -Eq ' debian | ubuntu | mint | pop ' ||
         { command -v apt-get >/dev/null 2>&1 && ! command -v dnf >/dev/null 2>&1 &&
           ! command -v pacman >/dev/null 2>&1; }; then
         run_root apt-get update
-        run_root apt-get install -y build-essential
+        run_root apt-get install -y build-essential linux-libc-dev
+        optional_apt gzip
     elif printf '%s' "$family" | grep -Eq ' fedora | rhel | centos | rocky | alma | nobara ' ||
         { command -v dnf >/dev/null 2>&1; }; then
-        run_root dnf install -y gcc make glibc-static
+        run_root dnf install -y gcc make glibc-static kernel-headers
+        optional_dnf gzip
     elif printf '%s' "$family" | grep -Eq ' suse | sles ' ||
         { command -v zypper >/dev/null 2>&1; }; then
-        run_root zypper --non-interactive install --no-recommends gcc make glibc-devel-static
+        run_root zypper --non-interactive install --no-recommends gcc make glibc-devel-static linux-glibc-devel
+        optional_zypper gzip
     elif printf '%s' "$family" | grep -Eq ' alpine ' ||
         { command -v apk >/dev/null 2>&1; }; then
-        run_root apk add build-base
+        run_root apk add build-base linux-headers
+        optional_apk gzip
     else
         echo "Do not know how to install packages on this system." >&2
-        echo "Need gcc and make." >&2
+        echo "Need a C compiler, make, and Linux kernel headers." >&2
         exit 1
     fi
 }
@@ -222,9 +246,18 @@ fi
 jobs=1
 if command -v nproc >/dev/null 2>&1; then
     jobs=$(nproc)
+elif command -v getconf >/dev/null 2>&1; then
+    jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
 fi
 
-make -j"$jobs"
+cc_bin=$(compiler)
+make -j"$jobs" CC="$cc_bin"
+
+echo "Built ./fallbackmounter with $cc_bin"
+if command -v file >/dev/null 2>&1; then
+    file ./fallbackmounter
+fi
+echo "Rebuild on the target machine when the CPU architecture or C library differs."
 
 if [ "$RUN_TEST" -eq 1 ]; then
     ./fallbackmounter --self-test

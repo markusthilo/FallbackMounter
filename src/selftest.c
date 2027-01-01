@@ -31,6 +31,32 @@ static int fail(int *errors, const char *msg)
     return 0;
 }
 
+static void sb_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+/* The fields of an ext4 superblock that mke2fs always fills in, for a 4 MiB volume with
+   1 KiB blocks. The signature alone is not taken for a file system. */
+static void put_ext4_sb(uint8_t *sb)
+{
+    sb_le32(sb + 0, 1024);   /* inodes */
+    sb_le32(sb + 4, 4096);   /* blocks */
+    sb_le32(sb + 20, 1);     /* first data block */
+    sb_le32(sb + 24, 0);     /* block size 1 KiB */
+    sb_le32(sb + 32, 8192);  /* blocks per group */
+    sb_le32(sb + 40, 1024);  /* inodes per group */
+    sb[56] = 0x53;
+    sb[57] = 0xef;
+    sb[58] = 1;              /* clean */
+    sb[60] = 1;              /* continue on errors */
+    sb_le32(sb + 76, 1);     /* dynamic revision */
+    sb[96] = 0x40;           /* extents */
+}
+
 static void put_mbr_sig(uint8_t *disk)
 {
     disk[510] = 0x55;
@@ -66,9 +92,7 @@ static int test_mbr_and_fat(void)
     b.len = N;
     put_part(disk + 0x1be, 0x83, 2048, 4096);
     put_mbr_sig(disk);
-    disk[2048 * 512 + 1024 + 56] = 0x53;
-    disk[2048 * 512 + 1024 + 57] = 0xef;
-    disk[2048 * 512 + 1024 + 96] = 0x40;
+    put_ext4_sb(disk + 2048 * 512 + 1024);
     fm_part_scan(blob_read, &b, N, &t);
     if (strcmp(t.scheme, "mbr") != 0 || t.nparts != 1 || t.parts[0].number != 1)
         fail(&errors, "MBR partition was not found");
@@ -954,6 +978,7 @@ static int test_raid_superblock(void)
     disk[4098] = 0x2b;
     disk[4099] = 0xa9;
     disk[4100] = 1;
+    disk[4096 + 144] = 8; /* the superblock records the sector it sits in */
     fm_part_scan(blob_read, &b, N, &t);
     if (!t.whole_disk || t.nparts != 1 || strcmp(t.parts[0].fs_guess, "linux_raid_member") != 0)
         fail(&errors, "metadata 1.2 superblock was not recognized");
@@ -969,17 +994,13 @@ static int test_raid_superblock(void)
         fail(&errors, "metadata 1.1 superblock was not recognized");
 
     memset(disk, 0, N);
-    disk[1024 + 56] = 0x53;
-    disk[1024 + 57] = 0xef;
-    disk[1024 + 96] = 0x40;
+    put_ext4_sb(disk + 1024);
     fm_part_scan(blob_read, &b, N, &t);
     if (strcmp(t.parts[0].fs_guess, "ext4") != 0)
         fail(&errors, "ext4 without RAID metadata was classified as something else");
 
     memset(disk, 0, N);
-    disk[1024 + 56] = 0x53;
-    disk[1024 + 57] = 0xef;
-    disk[1024 + 96] = 0x40;
+    put_ext4_sb(disk + 1024);
     {
         uint64_t sectors = (uint64_t)N / 512ull;
         uint64_t sb = ((sectors - 16ull) & ~7ull) * 512ull;
@@ -988,15 +1009,14 @@ static int test_raid_superblock(void)
         disk[sb + 2] = 0x2b;
         disk[sb + 3] = 0xa9;
         disk[sb + 4] = 1;
+        sb_le32(disk + sb + 144, (uint32_t)(sb / 512));
     }
     fm_part_scan(blob_read, &b, N, &t);
     if (strcmp(t.parts[0].fs_guess, "linux_raid_member") != 0)
         fail(&errors, "metadata 1.0 member was mounted as the filesystem it contains");
 
     memset(disk, 0, N);
-    disk[1024 + 56] = 0x53;
-    disk[1024 + 57] = 0xef;
-    disk[1024 + 96] = 0x40;
+    put_ext4_sb(disk + 1024);
     {
         uint64_t sb = (N & ~(65536ull - 1)) - 65536;
         disk[sb] = 0xfc;
@@ -1137,6 +1157,7 @@ static int test_structure_detail(void)
     disk[4098] = 0x2b;
     disk[4099] = 0xa9;
     disk[4100] = 1;
+    disk[4096 + 144] = 8; /* the superblock records the sector it sits in */
     memcpy(disk + 4096 + 16, "\xad\xb6\xc6\x8b\xaa\x11\x4c\xb5\x23\xb1\x7a\xc1\x5d\xdc\x2b\x54", 16);
     memcpy(disk + 4096 + 32, "host:pair", 9);
     put32(disk + 4096 + 72, 1);
@@ -1825,9 +1846,7 @@ static int test_ldm_spaces_and_scan(void)
     put_part(disk + 0x1be, 0x99, 64, 4096);
     put_mbr_sig(disk);
     ext_at = 64ull * 512 + 1048576;
-    disk[ext_at + 1024 + 56] = 0x53;
-    disk[ext_at + 1024 + 57] = 0xef;
-    disk[ext_at + 1024 + 96] = 0x40;
+    put_ext4_sb(disk + ext_at + 1024);
     fm_part_scan(blob_read, &b, N, &t);
     if (strcmp(t.scheme, "mbr") != 0 || t.nparts != 1 || strcmp(t.parts[0].fs_guess, "ext4") != 0 ||
         t.parts[0].data_off != 1048576)
@@ -1863,9 +1882,7 @@ static int test_ldm_spaces_and_scan(void)
     disk[2048 * 512 + 510] = 0x55;
     disk[2048 * 512 + 511] = 0xaa;
     ext_at = (2048ull + 128) * 512;
-    disk[ext_at + 1024 + 56] = 0x53;
-    disk[ext_at + 1024 + 57] = 0xef;
-    disk[ext_at + 1024 + 96] = 0x40;
+    put_ext4_sb(disk + ext_at + 1024);
     fm_part_scan(blob_read, &b, N, &t);
     if (strcmp(t.scheme, "mbr") != 0 || t.nparts != 1 || t.parts[0].start != ext_at ||
         strcmp(t.parts[0].fs_guess, "ext4") != 0)
@@ -1955,6 +1972,37 @@ static int expect_hello(fm_volfs *fs, const char *path, int *errors, const char 
     char got[16];
     int n = read_named(fs, path, got, sizeof got);
     if (n != 5 || memcmp(got, "hello", 5) != 0)
+        fail(errors, what);
+    return 0;
+}
+
+static int write_repeat(const char *path, char ch, size_t n)
+{
+    FILE *fp = fopen(path, "wb");
+    size_t i;
+    if (!fp)
+        return -1;
+    for (i = 0; i < n; i++) {
+        if (fputc(ch, fp) == EOF) {
+            fclose(fp);
+            return -1;
+        }
+    }
+    return fclose(fp) == 0 ? 0 : -1;
+}
+
+static int expect_repeat(fm_volfs *fs, const char *path, char ch, off_t off, int *errors, const char *what)
+{
+    uint64_t fh = 0;
+    char got[8];
+    int n;
+    if (fm_volfs_open_file(fs, path, &fh) != 0) {
+        fail(errors, what);
+        return 0;
+    }
+    n = fm_volfs_pread(fs, fh, got, sizeof got, off);
+    fm_volfs_release(fs, fh);
+    if (n != (int)sizeof got || got[0] != ch || got[7] != ch)
         fail(errors, what);
     return 0;
 }
@@ -2319,6 +2367,102 @@ static int test_volfs(void)
                     fs = NULL;
                 } else {
                     fail(&errors, "NILFS2 volume written by mkfs.nilfs2 could not be opened");
+                }
+            }
+            close(ifd);
+            unlink(image);
+        }
+    }
+    if (system("command -v mksquashfs >/dev/null 2>&1") == 0) {
+        char dir[] = "/tmp/fm-sqsrc-XXXXXX";
+        char image[] = "/tmp/fm-squash-XXXXXX";
+        char cmd[512];
+        int ifd;
+        if (mkdtemp(dir) && (ifd = mkstemp(image)) >= 0) {
+            char hello[256];
+            char big[256];
+            snprintf(hello, sizeof hello, "%s/hello.txt", dir);
+            snprintf(big, sizeof big, "%s/big.bin", dir);
+            close(ifd);
+            unlink(image);
+            if (fm_write_text(hello, "hello", 0644) == 0 && write_repeat(big, 'A', 200000) == 0) {
+                snprintf(cmd, sizeof cmd, "mksquashfs %s %s -noappend -quiet >/dev/null 2>&1", dir, image);
+                if (system(cmd) == 0 && fm_volfs_open("squashfs", image, &fs, err, sizeof err) == 0) {
+                    expect_hello(fs, "hello.txt", &errors, "SquashFS gzip file written by mksquashfs was not hello");
+                    expect_repeat(fs, "big.bin", 'A', 0, &errors, "SquashFS gzip large file was not readable");
+                    expect_repeat(fs, "big.bin", 'A', 131072, &errors,
+                                  "SquashFS gzip large file tail block was not readable");
+                    fm_volfs_close(fs);
+                    fs = NULL;
+                } else {
+                    fail(&errors, "SquashFS volume written by mksquashfs could not be opened");
+                }
+                unlink(image);
+                snprintf(cmd, sizeof cmd, "mksquashfs %s %s -noappend -quiet -comp zstd >/dev/null 2>&1", dir, image);
+                if (system(cmd) == 0 && fm_volfs_open("squashfs", image, &fs, err, sizeof err) == 0) {
+                    expect_hello(fs, "hello.txt", &errors, "SquashFS zstd file written by mksquashfs was not hello");
+                    expect_repeat(fs, "big.bin", 'A', 0, &errors, "SquashFS zstd large file was not readable");
+                    fm_volfs_close(fs);
+                    fs = NULL;
+                }
+                unlink(image);
+                snprintf(cmd, sizeof cmd, "mksquashfs %s %s -noappend -quiet -comp lzo >/dev/null 2>&1", dir, image);
+                if (system(cmd) == 0 && fm_volfs_open("squashfs", image, &fs, err, sizeof err) == 0) {
+                    expect_hello(fs, "hello.txt", &errors, "SquashFS lzo file written by mksquashfs was not hello");
+                    expect_repeat(fs, "big.bin", 'A', 0, &errors, "SquashFS lzo large file was not readable");
+                    fm_volfs_close(fs);
+                    fs = NULL;
+                }
+            }
+            unlink(image);
+            unlink(hello);
+            unlink(big);
+            rmdir(dir);
+        }
+    }
+    if (system("command -v mkfs.btrfs >/dev/null 2>&1") == 0) {
+        char dir[] = "/tmp/fm-btsrc-XXXXXX";
+        char image[] = "/tmp/fm-btrfs-XXXXXX";
+        char cmd[512];
+        int ifd;
+        if (mkdtemp(dir) && (ifd = mkstemp(image)) >= 0) {
+            char hello[256];
+            char big[256];
+            snprintf(hello, sizeof hello, "%s/hello.txt", dir);
+            snprintf(big, sizeof big, "%s/big.bin", dir);
+            if (ftruncate(ifd, 256 * 1024 * 1024) == 0 && fm_write_text(hello, "hello", 0644) == 0 &&
+                write_repeat(big, 'A', 200000) == 0) {
+                snprintf(cmd, sizeof cmd, "mkfs.btrfs -f -q -r %s --compress zstd %s >/dev/null 2>&1", dir, image);
+                if (system(cmd) == 0 && fm_volfs_open("btrfs", image, &fs, err, sizeof err) == 0) {
+                    expect_hello(fs, "hello.txt", &errors, "btrfs zstd file written by mkfs.btrfs was not hello");
+                    expect_repeat(fs, "big.bin", 'A', 0, &errors, "btrfs zstd large file was not readable");
+                    fm_volfs_close(fs);
+                    fs = NULL;
+                } else {
+                    fail(&errors, "btrfs volume written by mkfs.btrfs could not be opened");
+                }
+            }
+            close(ifd);
+            unlink(image);
+            unlink(hello);
+            unlink(big);
+            rmdir(dir);
+        }
+    }
+    if (system("command -v mkfs.jfs >/dev/null 2>&1") == 0) {
+        char image[] = "/tmp/fm-jfs-XXXXXX";
+        char cmd[512];
+        int ifd;
+        if ((ifd = mkstemp(image)) >= 0) {
+            if (ftruncate(ifd, 32 * 1024 * 1024) == 0) {
+                snprintf(cmd, sizeof cmd, "mkfs.jfs -q %s >/dev/null 2>&1", image);
+                if (system(cmd) == 0 && fm_volfs_open("jfs", image, &fs, err, sizeof err) == 0) {
+                    if (fm_volfs_getattr(fs, "", &st) != 0 || !S_ISDIR(st.st_mode))
+                        fail(&errors, "JFS root directory was not readable");
+                    fm_volfs_close(fs);
+                    fs = NULL;
+                } else {
+                    fail(&errors, "JFS volume written by mkfs.jfs could not be opened");
                 }
             }
             close(ifd);

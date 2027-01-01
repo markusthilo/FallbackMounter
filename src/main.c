@@ -90,19 +90,22 @@ static void usage(FILE *fp)
             "  --zfs-dataset NAME       open this ZFS dataset\n"
             "\n"
             "Export:\n"
-            "  TARGETDIR/<md5>_content_p1, <md5>_meta_p1, <md5>_info.txt, <md5>_info.json\n"
-            "  md5 is the EWF metadata MD5, or the source MD5 when that is absent\n"
-            "  A volume that spans images uses span_content_md0 and span_meta_md0\n"
-            "  Carving is on by default: <md5>_content_carved, <md5>_content_p1_carved\n"
+            "  TARGETDIR/<image>/<partition>/...  original tree, metadata fitted to the target\n"
+            "  TARGETDIR/<md5>_info.txt, <md5>_info.json\n"
+            "  -c, --csv FILE           write paths, metadata, and hashes as CSV\n"
+            "  -s, --sqlite FILE        write paths, metadata, and hashes as SQLite\n"
+            "  Carved files are listed in those files with type carved\n"
+            "  Carving is on by default: <image>/carved, <image>/<partition>.carved\n"
             "  --maxhashsize SIZE       hash files up to SIZE (default 1 GiB)\n"
-            "  --depth N                nested archives and disks (default 16)\n"
-            "  --jobs N                 worker threads\n"
+            "  -d, --depth N            dig into archives and image files (default 0)\n"
+            "  -j, --jobs N             worker threads (default 0 = CPU cores)\n"
             "  --no-carving             copy files only\n"
             "  --carving-only           carve only\n"
             "  --signatures FILE        PRONOM signature file\n"
             "\n"
             "Sources: EWF, raw, split, virtual disk, archive, live block device.\n"
-            "The source is opened read-only. Mount, export, and umount need root.\n",
+            "The source is opened read-only. Mount, export, and umount need root.\n"
+            "Runtime needs the Linux kernel: FUSE, NBD, device-mapper, and bind mounts.\n",
             FM_VERSION);
 }
 
@@ -249,7 +252,7 @@ static int cmd_probe(int argc, char **argv)
         return 2;
     }
     for (i = 0; i < nsources; i++) {
-        if (access(sources[i], R_OK) != 0 && need_root() != 0) {
+        if (access(sources[i], R_OK) != 0 && (errno == EACCES || errno == EPERM) && need_root() != 0) {
             wipe_passwords(pass_store);
             return 1;
         }
@@ -466,10 +469,16 @@ static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regio
                 fprintf(stderr, "unknown option %s\n", argv[i]);
                 return 2;
             }
-        } else if (hash_opt && (strcmp(argv[i], "--depth") == 0 || strncmp(argv[i], "--depth=", 8) == 0)) {
-            const char *value = strncmp(argv[i], "--depth=", 8) == 0 ? argv[i] + 8 : NULL;
+        } else if (hash_opt && (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--depth") == 0 ||
+                                strncmp(argv[i], "--depth=", 8) == 0 ||
+                                (strncmp(argv[i], "-d", 2) == 0 && argv[i][2] >= '0' && argv[i][2] <= '9'))) {
+            const char *value = NULL;
             char *end = NULL;
             long n;
+            if (strncmp(argv[i], "--depth=", 8) == 0)
+                value = argv[i] + 8;
+            else if (strncmp(argv[i], "-d", 2) == 0 && argv[i][2])
+                value = argv[i] + 2;
             if (!value) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "--depth needs a number\n");
@@ -484,10 +493,16 @@ static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regio
             }
             opt->nest_depth = (int)n;
             opt->nest_depth_set = 1;
-        } else if (hash_opt && (strcmp(argv[i], "--jobs") == 0 || strncmp(argv[i], "--jobs=", 7) == 0)) {
-            const char *value = strncmp(argv[i], "--jobs=", 7) == 0 ? argv[i] + 7 : NULL;
+        } else if (hash_opt && (strcmp(argv[i], "-j") == 0 || strcmp(argv[i], "--jobs") == 0 ||
+                                strncmp(argv[i], "--jobs=", 7) == 0 ||
+                                (strncmp(argv[i], "-j", 2) == 0 && argv[i][2] >= '0' && argv[i][2] <= '9'))) {
+            const char *value = NULL;
             char *end = NULL;
             long n;
+            if (strncmp(argv[i], "--jobs=", 7) == 0)
+                value = argv[i] + 7;
+            else if (strncmp(argv[i], "-j", 2) == 0 && argv[i][2])
+                value = argv[i] + 2;
             if (!value) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "--jobs needs a number\n");
@@ -496,12 +511,42 @@ static int parse_job(int argc, char **argv, fm_mount_opts *opt, fm_region *regio
                 value = argv[++i];
             }
             n = strtol(value, &end, 10);
-            if (!value[0] || !end || *end || n < 1 || n > 256) {
+            if (!value[0] || !end || *end || n < 0 || n > 1024) {
                 fprintf(stderr, "cannot parse thread count %s\n", value);
                 return 2;
             }
             opt->jobs = (int)n;
             opt->jobs_set = 1;
+        } else if (hash_opt && (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--csv") == 0 ||
+                                strncmp(argv[i], "--csv=", 6) == 0)) {
+            const char *value = strncmp(argv[i], "--csv=", 6) == 0 ? argv[i] + 6 : NULL;
+            if (!value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "--csv needs a file\n");
+                    return 2;
+                }
+                value = argv[++i];
+            }
+            if (!value[0]) {
+                fprintf(stderr, "--csv needs a file\n");
+                return 2;
+            }
+            opt->csv_path = value;
+        } else if (hash_opt && (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--sqlite") == 0 ||
+                                strncmp(argv[i], "--sqlite=", 9) == 0)) {
+            const char *value = strncmp(argv[i], "--sqlite=", 9) == 0 ? argv[i] + 9 : NULL;
+            if (!value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "--sqlite needs a file\n");
+                    return 2;
+                }
+                value = argv[++i];
+            }
+            if (!value[0]) {
+                fprintf(stderr, "--sqlite needs a file\n");
+                return 2;
+            }
+            opt->sqlite_path = value;
         } else if (hash_opt && strcmp(argv[i], "--no-carving") == 0) {
             opt->no_carving = 1;
         } else if (hash_opt && strcmp(argv[i], "--carving-only") == 0) {

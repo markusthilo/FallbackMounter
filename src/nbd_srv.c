@@ -4,6 +4,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/nbd.h>
+
+#ifndef NBD_CMD_WRITE_ZEROES
+#define NBD_CMD_WRITE_ZEROES 6
+#endif
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -17,6 +21,7 @@
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <dirent.h>
 
 /*
  * In-process NBD server. The kernel block device is read-only and never
@@ -105,8 +110,14 @@ static int read_image(fm_image *img, uint8_t *buf, uint32_t len, uint64_t off)
         int r = fm_image_pread(img, buf + got, len - got, off + got);
         if (r < 0)
             return -1;
-        if (r == 0)
+        if (r == 0) {
+            /* Nothing more to read. That is expected only past the end of the image, where
+               the device is padded to a full sector; inside the image it means the container
+               is cut short, and the read has to fail instead of returning zeros. */
+            if (off + got < fm_image_size(img))
+                return -1;
             break;
+        }
         got += (uint32_t)r;
     }
     if (got < len)
@@ -147,7 +158,9 @@ static int serve_one(struct nbd_conn *conn)
     if (len > FM_NBD_READ_MAX || (len > 0 && from > UINT64_MAX - len))
         return reply_status(conn->fd, &req, EINVAL);
 
-    buf = malloc(len);
+    /* zeroed: a reader that stops at the end of its volume must not leave heap contents in
+       the padding of the last sector */
+    buf = calloc(1, len);
     if (!buf)
         return reply_status(conn->fd, &req, ENOMEM);
     if (conn->pread(conn->ctx, buf, len, from) != 0) {
@@ -555,6 +568,137 @@ static int nbd_index_of(const char *dev)
     return index;
 }
 
+/* The kernel scans a new block device for partitions, and udev then assembles any md array
+   whose members are those partitions. Such an array holds the partitions open, and a
+   device-mapper map of the same range fails with "Device or resource busy". The array is
+   stopped again: this program reads the members itself. Only arrays whose members all lie on
+   this nbd device are stopped, so an array of the host is left alone. */
+static int slave_on_nbd(const char *slave, const char *base)
+{
+    size_t n = strlen(base);
+    if (strncmp(slave, base, n) != 0)
+        return 0;
+    return slave[n] == '\0' || slave[n] == 'p';
+}
+
+static int md_uses_only(const char *md, const char *base, int *foreign)
+{
+    char path[160];
+    DIR *d;
+    struct dirent *de;
+    int ours = 0;
+
+    *foreign = 0;
+    snprintf(path, sizeof path, "/sys/block/%s/slaves", md);
+    d = opendir(path);
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        if (slave_on_nbd(de->d_name, base))
+            ours++;
+        else
+            *foreign = 1;
+    }
+    closedir(d);
+    return ours > 0;
+}
+
+static void stop_kernel_md_on(const char *base)
+{
+    DIR *d = opendir("/sys/block");
+    struct dirent *de;
+
+    if (!d)
+        return;
+    while ((de = readdir(d)) != NULL) {
+        char node[80];
+        int foreign = 0;
+        int fd;
+
+        if (strncmp(de->d_name, "md", 2) != 0 || de->d_name[2] < '0' || de->d_name[2] > '9')
+            continue;
+        if (!md_uses_only(de->d_name, base, &foreign) || foreign)
+            continue;
+        snprintf(node, sizeof node, "/dev/%s", de->d_name);
+        fd = open(node, O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        /* STOP_ARRAY */
+        ioctl(fd, _IO(0x09, 0x32), 0);
+        close(fd);
+    }
+    closedir(d);
+}
+
+static int nbd_has_partitions(const char *base)
+{
+    char path[80];
+    DIR *d;
+    struct dirent *de;
+    int found = 0;
+
+    snprintf(path, sizeof path, "/sys/block/%s", base);
+    d = opendir(path);
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL) {
+        if (slave_on_nbd(de->d_name, base) && de->d_name[strlen(base)] == 'p')
+            found = 1;
+    }
+    closedir(d);
+    return found;
+}
+
+void fm_nbd_stop_kernel_md(const char *dev)
+{
+    if (dev && strncmp(dev, "/dev/nbd", 8) == 0)
+        stop_kernel_md_on(dev + 5);
+}
+
+void fm_nbd_release_kernel(const char *dev)
+{
+    const char *base;
+    int i;
+    int saw_part = 0;
+    int quiet = 0;
+
+    if (!dev || strncmp(dev, "/dev/nbd", 8) != 0)
+        return;
+    base = dev + 5;
+    /* Partition scan and the udev rule that starts md are not finished when the device
+       appears. Wait until the partitions are there and no array of this device remains. */
+    for (i = 0; i < 40; i++) {
+        if (nbd_has_partitions(base))
+            saw_part = 1;
+        stop_kernel_md_on(base);
+        if (saw_part || i >= 8) {
+            int foreign = 0;
+            int busy = 0;
+            DIR *d = opendir("/sys/block");
+            struct dirent *de;
+            if (d) {
+                while ((de = readdir(d)) != NULL) {
+                    if (strncmp(de->d_name, "md", 2) != 0 || de->d_name[2] < '0' || de->d_name[2] > '9')
+                        continue;
+                    if (md_uses_only(de->d_name, base, &foreign))
+                        busy = 1;
+                }
+                closedir(d);
+            }
+            if (!busy && (saw_part || i >= 8)) {
+                quiet++;
+                if (quiet >= 3)
+                    return;
+            } else {
+                quiet = 0;
+            }
+        }
+        usleep(100000);
+    }
+}
+
 int fm_nbd_wait_connected(const char *dev, pid_t pid, char *err, size_t errlen)
 {
     int index = nbd_index_of(dev);
@@ -565,15 +709,19 @@ int fm_nbd_wait_connected(const char *dev, pid_t pid, char *err, size_t errlen)
         snprintf(err, errlen, "internal error: bad nbd device");
         return -1;
     }
-    for (i = 0; i < 100; i++) {
+    /* A LUKS key slot is derived before the device is connected. Five million PBKDF2
+       iterations take well over the ten seconds this wait used to allow. */
+    for (i = 0; i < 1800; i++) {
         unsigned long long sectors = 0;
 
         if (pid > 0 && waitpid(pid, &st, WNOHANG) == pid) {
             snprintf(err, errlen, "read-only block device failed");
             return -1;
         }
-        if (nbd_sysfs_ull(index, "size", &sectors) == 0 && sectors > 0 && nbd_is_ro(index))
+        if (nbd_sysfs_ull(index, "size", &sectors) == 0 && sectors > 0 && nbd_is_ro(index)) {
+            fm_nbd_release_kernel(dev);
             return 0;
+        }
         usleep(100000);
     }
     snprintf(err, errlen, "timed out waiting for %s", dev);

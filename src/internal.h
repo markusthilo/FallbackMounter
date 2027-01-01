@@ -86,6 +86,14 @@ int fm_lvm_count(const fm_lvm *lv);
 const char *fm_lvm_name(const fm_lvm *lv, int index);
 uint64_t fm_lvm_size(const fm_lvm *lv, int index);
 int fm_lvm_pread(fm_lvm *lv, int index, void *buf, size_t n, uint64_t off);
+const char *fm_lvm_problem(const fm_lvm *lv, int index);
+const char *fm_lvm_note(const fm_lvm *lv, int index);
+int fm_lvm_group(const fm_lvm *lv, int index);
+int fm_lvm_groups(const fm_lvm *lv);
+const char *fm_lvm_group_name(const fm_lvm *lv, int group);
+int fm_lvm_group_missing(const fm_lvm *lv, int group);
+int fm_lvm_group_pvs(const fm_lvm *lv, int group);
+int fm_lvm_device_group(const fm_lvm *lv, int dev);
 void fm_lvm_close(fm_lvm *lv);
 int fm_nbd_serve_lvm(const char **devs, int ndevs, int index, const char *logfile, char *dev, size_t devlen,
                      pid_t *pid_out, char *err, size_t errlen);
@@ -126,6 +134,11 @@ int fm_pbkdf2_sha256(const uint8_t *pass, size_t passlen, const uint8_t *salt, s
                      uint8_t *out, size_t outlen);
 int fm_pbkdf2_sha1(const uint8_t *pass, size_t passlen, const uint8_t *salt, size_t saltlen, unsigned iter,
                    uint8_t *out, size_t outlen);
+void fm_sha512(const void *data, size_t n, uint8_t out[64]);
+size_t fm_digest_size(const char *hash);
+int fm_digest(const char *hash, const void *data, size_t n, uint8_t *out);
+int fm_pbkdf2(const char *hash, const uint8_t *pass, size_t passlen, const uint8_t *salt, size_t saltlen,
+              unsigned iter, uint8_t *out, size_t outlen);
 int fm_aes_ecb(const uint8_t *key, unsigned key_len, const uint8_t in[16], uint8_t out[16], int enc);
 int fm_aes_cbc(const uint8_t *key, unsigned key_len, const uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t n,
                int enc);
@@ -155,16 +168,23 @@ typedef struct fm_raid_geo {
     uint32_t chunk;
     int raid_disks;
     uint64_t data_offset;
-    uint64_t data_size;
+    uint64_t data_size; /* bytes used on every member; 0 when the array does not record it */
+    uint64_t dev_size;  /* data area of the member this was read from */
+    uint64_t events;    /* update counter; a member that is behind holds stale data */
     int role;
     char uuid[64];
 } fm_raid_geo;
 
 typedef struct fm_raid fm_raid;
 int fm_raid_read_member(const char *dev, fm_raid_geo *geo, char *err, size_t errlen);
+int fm_raid_arrange(const char **devs, int ndevs, fm_raid_geo *geo, int *role, char *err, size_t errlen);
+const char *fm_raid_level_name(int level, char *buf, size_t len);
 int fm_raid_write_spec(const char *path, const fm_raid_geo *geo, const char **members, int nmembers, char *err,
                        size_t errlen);
 int fm_raid_open_spec(const char *path, fm_raid **out, char *err, size_t errlen);
+typedef int (*fm_raid_member_fn)(void *ctx, int slot, void *buf, size_t n, uint64_t off);
+int fm_raid_open_members(const fm_raid_geo *geo, const uint8_t *have, fm_raid_member_fn rd, void *ctx,
+                         fm_raid **out, char *err, size_t errlen);
 int fm_raid_pread(fm_raid *raid, void *buf, size_t n, uint64_t off);
 uint64_t fm_raid_size(const fm_raid *raid);
 void fm_raid_close(fm_raid *raid);
@@ -181,6 +201,8 @@ int fm_vss_pread(fm_vss *vss, int index, void *buf, size_t n, uint64_t off);
 void fm_vss_close(fm_vss *vss);
 int fm_nbd_find_free(char *dev, size_t devlen, char *err, size_t errlen);
 int fm_nbd_wait_connected(const char *dev, pid_t pid, char *err, size_t errlen);
+void fm_nbd_release_kernel(const char *dev);
+void fm_nbd_stop_kernel_md(const char *dev);
 void fm_nbd_claim_done(void);
 int fm_nbd_disconnect(const char *dev);
 
@@ -217,6 +239,53 @@ int fm_mount_fs(const char *dev, const char *target, const char *fstype,
 int fm_umount_path(const char *path, int lazy, char *err, size_t errlen);
 
 const char *fm_state_root(void);
+
+struct fm_catalog_row {
+    const char *path;
+    const char *exported;
+    const char *volume;
+    const char *filesystem;
+    const char *name;
+    const char *type;
+    int have_stat;
+    unsigned mode;
+    unsigned permissions;
+    unsigned long long uid;
+    unsigned long long gid;
+    unsigned long long size;
+    unsigned long long nlink;
+    unsigned long long inode;
+    unsigned long long rdev;
+    unsigned long long blocks;
+    unsigned long long blksize;
+    long long atime;
+    long atime_nsec;
+    long long mtime;
+    long mtime_nsec;
+    long long ctime;
+    long ctime_nsec;
+    int have_hash_limit;
+    unsigned long long hash_limit;
+    const char *md5;
+    const char *sha1;
+    const char *hash_skipped;
+    const char *link;
+    const char *error;
+    const char *fs_meta;
+    int have_carve;
+    long long offset;
+    long long length;
+    const char *how;
+    const char *puid;
+    const char *format;
+    const char *pronom;
+};
+
+int fm_find_pronom(char *out, size_t outlen);
+int fm_catalog_open(const char *csv_path, const char *sqlite_path, char *err, size_t errlen);
+void fm_catalog_close(void);
+int fm_catalog_wanted(void);
+void fm_catalog_put(const struct fm_catalog_row *row);
 
 #include "volfs.h"
 

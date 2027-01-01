@@ -60,37 +60,64 @@ static uint32_t pxd_len(const uint8_t *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
 }
 
-static int parse_xads(const uint8_t *xt, jfs_xad *out, int max)
+#define JFS_BT_ROOT 0x01u
+#define JFS_BT_LEAF 0x02u
+#define JFS_BT_INTERNAL 0x04u
+#define JFS_XTPAGE 4096u
+
+static void parse_xad(const uint8_t *x, jfs_xad *out)
 {
-    uint16_t next = fm_le16(xt + 2);
-    int count;
-    int i;
-    if (next < 2)
-        return 0;
-    count = next - 2;
-    if (count > max)
-        count = max;
-    for (i = 0; i < count; i++) {
-        const uint8_t *x = xt + 16 + (size_t)i * 16;
-        out[i].off = ((uint64_t)x[3] << 32) | fm_le32(x + 4);
-        out[i].len = (uint32_t)x[8] | ((uint32_t)x[9] << 8) | ((uint32_t)x[10] << 16);
-        out[i].addr = ((uint64_t)x[11] << 32) | fm_le32(x + 12);
-    }
-    return count;
+    out->off = ((uint64_t)x[3] << 32) | fm_le32(x + 4);
+    out->len = (uint32_t)x[8] | ((uint32_t)x[9] << 8) | ((uint32_t)x[10] << 16);
+    out->addr = ((uint64_t)x[11] << 32) | fm_le32(x + 12);
 }
 
-static int map_xt(const uint8_t *xt, uint64_t logical, uint64_t *phys)
+static int xt_lookup_page(const jfs_fs *j, const uint8_t *xt, uint32_t bytes, uint64_t logical, uint64_t *phys,
+                          int depth)
 {
-    jfs_xad xad[8];
-    int n = parse_xads(xt, xad, 8);
-    int i;
-    for (i = 0; i < n; i++) {
-        if (logical >= xad[i].off && logical < xad[i].off + xad[i].len) {
-            *phys = xad[i].addr + (logical - xad[i].off);
+    uint8_t flag = xt[16];
+    uint16_t next = fm_le16(xt + 18);
+    uint16_t i;
+    if (depth > 8 || bytes < 32 || next < 2)
+        return -1;
+    if (next > bytes / 16u)
+        next = (uint16_t)(bytes / 16u);
+    if (flag & JFS_BT_INTERNAL) {
+        for (i = 2; i < next; i++) {
+            jfs_xad xad;
+            uint8_t child[JFS_XTPAGE];
+            parse_xad(xt + (size_t)i * 16, &xad);
+            if (xad.addr == 0 || xad.len == 0)
+                continue;
+            if (i + 1 < next) {
+                jfs_xad nxt;
+                parse_xad(xt + (size_t)(i + 1) * 16, &nxt);
+                if (logical >= nxt.off)
+                    continue;
+            }
+            if (logical < xad.off && i > 2)
+                continue;
+            if (pread_full(j->fd, child, sizeof child, (off_t)xad.addr * j->bsize) != 0)
+                continue;
+            if (xt_lookup_page(j, child, sizeof child, logical, phys, depth + 1) == 0)
+                return 0;
+        }
+        return -1;
+    }
+    for (i = 2; i < next; i++) {
+        jfs_xad xad;
+        parse_xad(xt + (size_t)i * 16, &xad);
+        if (xad.len && logical >= xad.off && logical < xad.off + xad.len) {
+            *phys = xad.addr + (logical - xad.off);
             return 0;
         }
     }
     return -1;
+}
+
+static int map_xt(const jfs_fs *j, const uint8_t *ino, uint64_t logical, uint64_t *phys)
+{
+    return xt_lookup_page(j, ino + 224, 288, logical, phys, 0);
 }
 
 static int read_inode(const jfs_fs *j, uint32_t ino, uint8_t *buf)
@@ -104,7 +131,7 @@ static int read_inode(const jfs_fs *j, uint32_t ino, uint8_t *buf)
     uint64_t addr;
     uint32_t len;
     uint64_t blk;
-    if (map_xt(j->map_ino + 240, (uint64_t)iag + 1, &page) != 0)
+    if (map_xt(j, j->map_ino, (uint64_t)iag + 1, &page) != 0)
         return -1;
     iagb = malloc(j->bsize < 4096 ? 4096 : j->bsize);
     if (!iagb)
@@ -137,41 +164,92 @@ static void utf16_name(const uint8_t *p, unsigned nchars, char *out, size_t outl
     out[o] = '\0';
 }
 
-#define JFS_BT_LEAF 0x02u
-#define JFS_BT_INTERNAL 0x04u
-
-static int dir_slot_name(const uint8_t *e, char *ent, size_t entlen, uint32_t *child)
+static int dir_entry_name(const uint8_t *page, uint32_t pagesz, unsigned slot, int internal, char *ent, size_t entlen,
+                          uint32_t *child, uint64_t *addr, uint32_t *len)
 {
-    unsigned nlen = e[5];
-    if (nlen == 0 || nlen > 11)
+    const uint8_t *head;
+    unsigned nlen;
+    unsigned npos = 0;
+    int next;
+    uint8_t raw[512];
+    unsigned maxslot = pagesz / 32u;
+    if (slot >= maxslot)
         return -1;
-    utf16_name(e + 6, nlen, ent, entlen);
-    if (child)
-        *child = fm_le32(e);
-    return ent[0] ? 0 : -1;
+    head = page + slot * 32;
+    if (internal) {
+        if (addr)
+            *addr = pxd_addr(head);
+        if (len)
+            *len = pxd_len(head);
+        next = (int8_t)head[8];
+        nlen = head[9];
+        if (nlen > 11)
+            nlen = 11;
+        memcpy(raw, head + 10, nlen * 2u);
+        npos = nlen;
+    } else {
+        if (child)
+            *child = fm_le32(head);
+        next = (int8_t)head[4];
+        nlen = head[5];
+        if (nlen > 11)
+            nlen = 11;
+        memcpy(raw, head + 6, nlen * 2u);
+        npos = nlen;
+        nlen = head[5];
+    }
+    while (next >= 0 && npos < nlen && (unsigned)next < maxslot) {
+        const uint8_t *sl = page + (unsigned)next * 32;
+        unsigned take = nlen - npos;
+        if (take > 15)
+            take = 15;
+        memcpy(raw + npos * 2u, sl + 2, take * 2u);
+        npos += take;
+        next = (int8_t)sl[0];
+    }
+    utf16_name(raw, npos, ent, entlen);
+    return ent[0] || internal ? 0 : -1;
 }
 
 static int dir_walk_page(const jfs_fs *j, const uint8_t *page, uint32_t pagesz, int root, const char *want,
                          uint32_t *child, int (*cb)(void *, const char *), void *user, int depth)
 {
-    uint8_t flag = page[0];
-    unsigned next = page[1];
-    unsigned slot;
+    uint8_t flag;
+    unsigned next;
+    unsigned i;
+    const uint8_t *stbl;
     unsigned maxslot;
-    uint32_t hdr = root ? 16u : 32u;
-    if (depth > 16 || pagesz < hdr + 32)
+    if (depth > 16 || pagesz < 64)
         return want ? -1 : 0;
-    maxslot = (pagesz - hdr) / 32u;
-    if (next < maxslot)
-        maxslot = next;
+    flag = page[16];
+    next = page[17];
+    if (root) {
+        stbl = page + 24;
+        maxslot = 9;
+        if (pagesz < 288)
+            return want ? -1 : 0;
+    } else {
+        unsigned stblindex = page[21];
+        maxslot = page[20] ? page[20] : pagesz / 32u;
+        if (maxslot > pagesz / 32u)
+            maxslot = pagesz / 32u;
+        if (stblindex >= maxslot)
+            return want ? -1 : 0;
+        stbl = page + stblindex * 32;
+    }
+    if (next > 128)
+        next = 128;
     if (flag & JFS_BT_INTERNAL) {
-        for (slot = 0; slot < maxslot; slot++) {
-            const uint8_t *e = page + hdr + slot * 32;
-            uint64_t addr = pxd_addr(e);
-            uint32_t len = pxd_len(e);
+        for (i = 0; i < next; i++) {
+            unsigned slot = (uint8_t)stbl[i];
+            char ent[JFS_NAME];
+            uint64_t addr = 0;
+            uint32_t len = 0;
             uint8_t *childpg;
             uint32_t bytes;
             int rc;
+            if (dir_entry_name(page, pagesz, slot, 1, ent, sizeof ent, NULL, &addr, &len) != 0)
+                continue;
             if (addr == 0 || len == 0)
                 continue;
             bytes = len * j->bsize;
@@ -193,11 +271,11 @@ static int dir_walk_page(const jfs_fs *j, const uint8_t *page, uint32_t pagesz, 
         }
         return want ? -1 : 0;
     }
-    for (slot = 0; slot < maxslot; slot++) {
-        const uint8_t *e = page + hdr + slot * 32;
+    for (i = 0; i < next; i++) {
+        unsigned slot = (uint8_t)stbl[i];
         char ent[JFS_NAME];
         uint32_t ino = 0;
-        if (dir_slot_name(e, ent, sizeof ent, &ino) != 0)
+        if (dir_entry_name(page, pagesz, slot, 0, ent, sizeof ent, &ino, NULL, NULL) != 0)
             continue;
         if (want) {
             if (strcmp(ent, want) == 0) {
@@ -209,14 +287,15 @@ static int dir_walk_page(const jfs_fs *j, const uint8_t *page, uint32_t pagesz, 
             return 0;
         }
     }
+    (void)maxslot;
     return want ? -1 : 0;
 }
 
 static int dir_find(const jfs_fs *j, const uint8_t *ino, const char *name, uint32_t *child)
 {
-    if (!S_ISDIR(fm_le16(ino + 52)))
+    if (!S_ISDIR(fm_le32(ino + 52)))
         return -1;
-    return dir_walk_page(j, ino + 240, 256, 1, name, child, NULL, NULL, 0);
+    return dir_walk_page(j, ino + 224, 288, 1, name, child, NULL, NULL, 0);
 }
 
 static int lookup(const jfs_fs *j, const char *path, uint8_t *ino, uint32_t *nr)
@@ -261,7 +340,7 @@ static int read_bytes(const jfs_fs *j, const uint8_t *ino, uint64_t pos, void *b
     }
     if (pos + n > size)
         n = (size_t)(size - pos);
-    if (S_ISLNK(fm_le16(ino + 52)) && size < 128 && fm_le64(ino + 32) == 0) {
+    if (S_ISLNK(fm_le32(ino + 52)) && size < 128 && fm_le64(ino + 32) == 0) {
         memcpy(dst, ino + 256, n);
         *got = n;
         return 0;
@@ -274,7 +353,7 @@ static int read_bytes(const jfs_fs *j, const uint8_t *ino, uint64_t pos, void *b
         uint64_t phys = 0;
         if (chunk > n - done)
             chunk = n - done;
-        if (map_xt(ino + 240, bno, &phys) != 0)
+        if (map_xt(j, ino, bno, &phys) != 0)
             return -1;
         if (pread_full(j->fd, dst + done, chunk, (off_t)phys * j->bsize + boff) != 0)
             return -1;
@@ -287,7 +366,7 @@ static int read_bytes(const jfs_fs *j, const uint8_t *ino, uint64_t pos, void *b
 static void fill_stat(const jfs_fs *j, const uint8_t *ino, uint32_t nr, struct stat *st)
 {
     memset(st, 0, sizeof *st);
-    st->st_mode = fm_le16(ino + 52);
+    st->st_mode = fm_le32(ino + 52) & 0177777u;
     st->st_nlink = fm_le32(ino + 40);
     st->st_uid = fm_le32(ino + 44);
     st->st_gid = fm_le32(ino + 48);
@@ -320,9 +399,9 @@ static int jfs_readdir(void *priv, const char *path, int (*cb)(void *, const cha
     uint8_t ino[512];
     if (lookup(priv, path, ino, NULL) != 0)
         return -ENOENT;
-    if (!S_ISDIR(fm_le16(ino + 52)))
+    if (!S_ISDIR(fm_le32(ino + 52)))
         return -ENOTDIR;
-    return dir_walk_page(priv, ino + 240, 256, 1, NULL, NULL, cb, user, 0);
+    return dir_walk_page(priv, ino + 224, 288, 1, NULL, NULL, cb, user, 0);
 }
 
 static int jfs_readlink(void *priv, const char *path, char *buf, size_t buflen)
@@ -333,7 +412,7 @@ static int jfs_readlink(void *priv, const char *path, char *buf, size_t buflen)
         return -EINVAL;
     if (lookup(priv, path, ino, NULL) != 0)
         return -ENOENT;
-    if (!S_ISLNK(fm_le16(ino + 52)))
+    if (!S_ISLNK(fm_le32(ino + 52)))
         return -EINVAL;
     if (read_bytes(priv, ino, 0, buf, buflen - 1, &got) != 0)
         return -EIO;
@@ -350,7 +429,7 @@ static int jfs_open_file(void *priv, const char *path, uint64_t *fh)
     int i;
     if (lookup(j, path, ino, &nr) != 0)
         return -ENOENT;
-    if (S_ISDIR(fm_le16(ino + 52)))
+    if (S_ISDIR(fm_le32(ino + 52)))
         return -EISDIR;
     for (i = 0; i < j->nopen; i++) {
         if (!j->open[i])

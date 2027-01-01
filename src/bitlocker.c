@@ -35,6 +35,8 @@ typedef struct bde_vmk {
     int have_salt;
     bde_ccm ccm;
     int have_ccm;
+    bde_ccm ccm_alt;
+    int have_ccm_alt;
 } bde_vmk;
 
 struct fm_bde {
@@ -412,6 +414,35 @@ static void ccm_free(bde_ccm *ccm)
     ccm->len = 0;
 }
 
+static int store_vmk_ccm(bde_vmk *vmk, const uint8_t *data, size_t len)
+{
+    if (!vmk->have_ccm) {
+        if (parse_ccm(data, len, &vmk->ccm) != 0)
+            return -1;
+        vmk->have_ccm = 1;
+        return 0;
+    }
+    if (!vmk->have_ccm_alt) {
+        if (parse_ccm(data, len, &vmk->ccm_alt) != 0)
+            return -1;
+        vmk->have_ccm_alt = 1;
+    }
+    return 0;
+}
+
+static void drop_vmks(fm_bde *bde)
+{
+    int i;
+
+    for (i = 0; i < bde->nvmk; i++) {
+        ccm_free(&bde->vmk[i].ccm);
+        ccm_free(&bde->vmk[i].ccm_alt);
+    }
+    bde->nvmk = 0;
+    ccm_free(&bde->fvek_ccm);
+    bde->have_fvek = 0;
+}
+
 static int parse_vmk(const uint8_t *data, size_t len, bde_vmk *vmk)
 {
     size_t pos = 28;
@@ -438,14 +469,11 @@ static int parse_vmk(const uint8_t *data, size_t len, bde_vmk *vmk)
             unsigned nesize;
             memcpy(vmk->salt, val + 4, 16);
             vmk->have_salt = 1;
-            if (dlen >= 28) {
-                nesize = fm_le16(val + 20);
-                if (nesize >= 8 && 20 + nesize <= dlen && fm_le16(val + 24) == 5)
-                    parse_ccm(val + 28, nesize - 8, &vmk->ccm) == 0 && (vmk->have_ccm = 1);
-            }
-        } else if (vtype == 5 && !vmk->have_ccm) {
-            if (parse_ccm(val, dlen, &vmk->ccm) == 0)
-                vmk->have_ccm = 1;
+            nesize = fm_le16(val + 20);
+            if (nesize >= 8 && 20 + nesize <= dlen && fm_le16(val + 24) == 5)
+                store_vmk_ccm(vmk, val + 28, nesize - 8);
+        } else if (vtype == 5) {
+            store_vmk_ccm(vmk, val, dlen);
         }
         pos += esize;
     }
@@ -563,62 +591,80 @@ static int load_metadata(fm_bde *bde, const uint8_t *boot)
     } else {
         return -1;
     }
-    for (i = 0; i < 3; i++) {
-        uint8_t head[128];
-        if (offs[i] < 512 || offs[i] + 128 > bde->size)
-            continue;
-        if (pread_all(bde->fd, head, sizeof head, offs[i]) != 0)
-            continue;
-        if (memcmp(head, "-FVE-FS-", 8) != 0)
-            continue;
-        version = fm_le16(head + 10);
-        msize = fm_le32(head + 64);
-        if (msize < 112 || msize > BDE_META_MAX || offs[i] + 64 + msize > bde->size)
-            continue;
-        block = malloc(64 + msize);
-        if (!block)
-            return -1;
-        if (pread_all(bde->fd, block, 64 + msize, offs[i]) != 0) {
+    {
+        int loaded = 0;
+
+        for (i = 0; i < 3; i++) {
+            uint8_t head[128];
+            int d, dup = 0;
+            if (offs[i] < 512 || offs[i] + 128 > bde->size)
+                continue;
+            if (pread_all(bde->fd, head, sizeof head, offs[i]) != 0)
+                continue;
+            if (memcmp(head, "-FVE-FS-", 8) != 0)
+                continue;
+            version = fm_le16(head + 10);
+            msize = fm_le32(head + 64);
+            if (msize < 112 || msize > BDE_META_MAX || offs[i] + 64 + msize > bde->size)
+                continue;
+            for (d = 0; d < bde->nmeta; d++) {
+                if (bde->meta[d].off == offs[i])
+                    dup = 1;
+            }
+            if (dup)
+                continue;
+            block = malloc(64 + msize);
+            if (!block)
+                return -1;
+            if (pread_all(bde->fd, block, 64 + msize, offs[i]) != 0) {
+                free(block);
+                block = NULL;
+                continue;
+            }
+            if (bde->nmeta < 3) {
+                bde->meta[bde->nmeta].off = offs[i];
+                bde->meta[bde->nmeta].len = 65536;
+                if (bde->meta[bde->nmeta].off + bde->meta[bde->nmeta].len > bde->size)
+                    bde->meta[bde->nmeta].len = bde->size - bde->meta[bde->nmeta].off;
+                bde->nmeta++;
+            }
+            if (!loaded) {
+                bde->method = fm_le16(block + 64 + 36);
+                if (version >= 2) {
+                    unsigned hsectors = fm_le32(block + 28);
+                    bde->header_off = fm_le64(block + 56);
+                    bde->header_len = (uint64_t)(hsectors ? hsectors : 16) * bde->sector;
+                }
+                pos = 112;
+                while (pos + 8 <= 64 + msize) {
+                    unsigned esize = fm_le16(block + pos);
+                    unsigned etype, vtype;
+                    if (esize < 8 || pos + esize > 64 + msize)
+                        break;
+                    etype = fm_le16(block + pos + 2);
+                    vtype = fm_le16(block + pos + 4);
+                    if (etype == 2 && bde->nvmk < 16 &&
+                        parse_vmk(block + pos + 8, esize - 8, &bde->vmk[bde->nvmk]) == 0)
+                        bde->nvmk++;
+                    else if (etype == 3 && vtype == 5 && !bde->have_fvek) {
+                        if (parse_ccm(block + pos + 8, esize - 8, &bde->fvek_ccm) == 0)
+                            bde->have_fvek = 1;
+                    } else if (etype == 0x0f && esize >= 24) {
+                        bde->header_off = fm_le64(block + pos + 8);
+                        bde->header_len = fm_le64(block + pos + 16);
+                    }
+                    pos += esize;
+                }
+                if (bde->have_fvek && bde->nvmk > 0)
+                    loaded = 1;
+                else
+                    drop_vmks(bde);
+            }
             free(block);
             block = NULL;
-            continue;
         }
-        bde->method = fm_le32(block + 64 + 36);
-        if (version >= 2) {
-            unsigned hsectors = fm_le32(block + 28);
-            bde->header_off = fm_le64(block + 56);
-            bde->header_len = (uint64_t)(hsectors ? hsectors : 16) * bde->sector;
-        }
-        bde->meta[bde->nmeta].off = offs[i];
-        bde->meta[bde->nmeta].len = 65536;
-        if (bde->meta[bde->nmeta].off + bde->meta[bde->nmeta].len > bde->size)
-            bde->meta[bde->nmeta].len = bde->size - bde->meta[bde->nmeta].off;
-        bde->nmeta++;
-        pos = 112;
-        while (pos + 8 <= 64 + msize) {
-            unsigned esize = fm_le16(block + pos);
-            unsigned etype, vtype;
-            if (esize < 8 || pos + esize > 64 + msize)
-                break;
-            etype = fm_le16(block + pos + 2);
-            vtype = fm_le16(block + pos + 4);
-            if (etype == 2 && bde->nvmk < 16 &&
-                parse_vmk(block + pos + 8, esize - 8, &bde->vmk[bde->nvmk]) == 0)
-                bde->nvmk++;
-            else if (etype == 3 && vtype == 5 && !bde->have_fvek) {
-                if (parse_ccm(block + pos + 8, esize - 8, &bde->fvek_ccm) == 0)
-                    bde->have_fvek = 1;
-            } else if (etype == 0x0f && esize >= 24) {
-                bde->header_off = fm_le64(block + pos + 8);
-                bde->header_len = fm_le64(block + pos + 16);
-            }
-            pos += esize;
-        }
-        free(block);
-        if (bde->have_fvek && bde->nvmk > 0)
-            return 0;
+        return loaded ? 0 : -1;
     }
-    return -1;
 }
 
 static int stretch_key(const uint8_t initial[32], const uint8_t salt[16], uint8_t out[32])
@@ -697,23 +743,32 @@ static int recovery_stretch(const char *secret, const uint8_t salt[16], uint8_t 
     return stretch_key(initial, salt, out);
 }
 
-static int unwrap_vmk(const bde_vmk *vmk, const uint8_t kek[32], uint8_t vmk_out[32])
+static int unwrap_ccm(const bde_ccm *ccm, const uint8_t kek[32], uint8_t vmk_out[32])
 {
     uint8_t *plain;
     int rc = -1;
 
-    if (!vmk->have_ccm || vmk->ccm.len < 44)
+    if (!ccm || ccm->len < 44)
         return -1;
-    plain = malloc(vmk->ccm.len);
+    plain = malloc(ccm->len);
     if (!plain)
         return -1;
-    if (ccm_decrypt(kek, &vmk->ccm, plain) == 0 && fm_le16(plain + 4) == 1 && vmk->ccm.len >= 44) {
+    if (ccm_decrypt(kek, ccm, plain) == 0 && fm_le16(plain + 4) == 1 && ccm->len >= 44) {
         memcpy(vmk_out, plain + 12, 32);
         rc = 0;
     }
-    explicit_bzero(plain, vmk->ccm.len);
+    explicit_bzero(plain, ccm->len);
     free(plain);
     return rc;
+}
+
+static int unwrap_vmk(const bde_vmk *vmk, const uint8_t kek[32], uint8_t vmk_out[32])
+{
+    if (vmk->have_ccm && unwrap_ccm(&vmk->ccm, kek, vmk_out) == 0)
+        return 0;
+    if (vmk->have_ccm_alt && unwrap_ccm(&vmk->ccm_alt, kek, vmk_out) == 0)
+        return 0;
+    return -1;
 }
 
 static int unwrap_fvek(fm_bde *bde, const uint8_t vmk[32])
@@ -936,8 +991,10 @@ void fm_bde_close(fm_bde *bde)
         return;
     if (bde->fd >= 0)
         close(bde->fd);
-    for (i = 0; i < bde->nvmk; i++)
+    for (i = 0; i < bde->nvmk; i++) {
         ccm_free(&bde->vmk[i].ccm);
+        ccm_free(&bde->vmk[i].ccm_alt);
+    }
     ccm_free(&bde->fvek_ccm);
     free(bde->eow_bits);
     explicit_bzero(bde->fvek, sizeof bde->fvek);
@@ -958,6 +1015,8 @@ static int read_sector(fm_bde *bde, uint8_t *sector, uint64_t off)
     if (off >= bde->size)
         return 0;
     if (in_range(bde->meta, bde->nmeta, off, NULL, NULL))
+        return 0;
+    if (bde->header_off && off >= bde->header_off && off < bde->header_off + bde->header_len)
         return 0;
     if (bde->header_off && off < bde->header_len)
         src = bde->header_off + off;

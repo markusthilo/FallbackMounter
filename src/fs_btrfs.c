@@ -8,9 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
-#ifdef HAVE_ZSTD
 #include <zstd.h>
-#endif
 
 #define BT_SUPER 0x10000u
 #define BT_HEADER 101u
@@ -679,128 +677,138 @@ static int btrfs_readdir(void *priv, const char *path, int (*cb)(void *, const c
 
 static int lzo1x_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_len, size_t *got)
 {
-    size_t ip = 0;
-    size_t op = 0;
-    unsigned t;
-    if (in_len < 1)
+    const uint8_t *ip = in;
+    const uint8_t *ip_end = in + in_len;
+    uint8_t *op = out;
+    uint8_t *op_end = out + out_len;
+    const uint8_t *m_pos;
+    size_t t;
+    size_t next;
+    size_t state = 0;
+
+    if (in_len < 3)
         return -1;
-    t = in[ip++];
-    if (t > 17) {
-        t -= 17;
-        if (t < 4)
-            goto match_small;
-        if (t > out_len || t > in_len - ip)
-            return -1;
-        memcpy(out, in + ip, t);
-        op = t;
-        ip += t;
+    if (in_len >= 5 && *ip == 17)
+        ip += 2;
+    if (ip >= ip_end)
+        return -1;
+    if (*ip > 17) {
+        t = (size_t)(*ip++ - 17);
+        if (t < 4) {
+            next = t;
+            goto match_next;
+        }
+        goto copy_literal_run;
     }
     for (;;) {
-        unsigned m_off;
-        unsigned m_len;
-        if (ip >= in_len)
+        if (ip >= ip_end)
             return -1;
-        t = in[ip++];
+        t = *ip++;
         if (t < 16) {
-            if (t == 0) {
-                while (ip < in_len && in[ip] == 0) {
-                    t += 255;
+            if (state == 0) {
+                if (t == 0) {
+                    const uint8_t *ip_last = ip;
+                    size_t offset;
+                    while (ip < ip_end && *ip == 0)
+                        ip++;
+                    if (ip >= ip_end)
+                        return -1;
+                    offset = (size_t)(ip - ip_last);
+                    t += (offset << 8) - offset + 15u + *ip++;
+                }
+                t += 3;
+copy_literal_run:
+                if (t > (size_t)(op_end - op) || t > (size_t)(ip_end - ip))
+                    return -1;
+                memcpy(op, ip, t);
+                op += t;
+                ip += t;
+                state = 4;
+                continue;
+            }
+            if (state != 4) {
+                if (ip >= ip_end)
+                    return -1;
+                next = t & 3u;
+                m_pos = op - 1 - (t >> 2) - ((size_t)*ip++ << 2);
+                if (m_pos < out || op + 2 > op_end)
+                    return -1;
+                op[0] = m_pos[0];
+                op[1] = m_pos[1];
+                op += 2;
+                goto match_next;
+            }
+            if (ip >= ip_end)
+                return -1;
+            next = t & 3u;
+            m_pos = op - (1 + 0x0800) - (t >> 2) - ((size_t)*ip++ << 2);
+            t = 3;
+        } else if (t >= 64) {
+            if (ip >= ip_end)
+                return -1;
+            next = t & 3u;
+            m_pos = op - 1 - ((t >> 2) & 7u) - ((size_t)*ip++ << 3);
+            t = (t >> 5) + 1u;
+        } else if (t >= 32) {
+            uint16_t packed;
+            t = (t & 31u) + 2u;
+            if (t == 2) {
+                const uint8_t *ip_last = ip;
+                size_t offset;
+                while (ip < ip_end && *ip == 0)
                     ip++;
-                }
-                if (ip >= in_len)
+                if (ip >= ip_end)
                     return -1;
-                t += 15 + in[ip++];
+                offset = (size_t)(ip - ip_last);
+                t += (offset << 8) - offset + 31u + *ip++;
             }
-            t += 3;
-            if (op + t > out_len || ip + t > in_len)
+            if (ip + 2 > ip_end)
                 return -1;
-            memcpy(out + op, in + ip, t);
-            op += t;
-            ip += t;
-            if (ip >= in_len)
-                break;
-            t = in[ip++];
-            if (t < 16) {
-                if (ip >= in_len)
+            packed = (uint16_t)(ip[0] | ((uint16_t)ip[1] << 8));
+            ip += 2;
+            m_pos = op - 1 - (packed >> 2);
+            next = packed & 3u;
+        } else {
+            unsigned token = (unsigned)t;
+            uint16_t packed;
+            t = (token & 7u) + 2u;
+            if (t == 2) {
+                const uint8_t *ip_last = ip;
+                size_t offset;
+                while (ip < ip_end && *ip == 0)
+                    ip++;
+                if (ip >= ip_end)
                     return -1;
-                m_off = 0x0801u + (t >> 2) + ((unsigned)in[ip++] << 2);
-                m_len = 3;
-                goto copy_match;
+                offset = (size_t)(ip - ip_last);
+                t += (offset << 8) - offset + 7u + *ip++;
             }
+            if (ip + 2 > ip_end)
+                return -1;
+            packed = (uint16_t)(ip[0] | ((uint16_t)ip[1] << 8));
+            ip += 2;
+            m_pos = op - ((token & 8u) << 11) - (packed >> 2);
+            next = packed & 3u;
+            if (m_pos == op) {
+                *got = (size_t)(op - out);
+                return 0;
+            }
+            m_pos -= 0x4000;
         }
-        for (;;) {
-            if (t >= 64) {
-                if (ip >= in_len)
-                    return -1;
-                m_off = 1 + ((t >> 2) & 7) + ((unsigned)in[ip++] << 3);
-                m_len = (t >> 5) + 1;
-            } else if (t >= 32) {
-                m_len = t & 31;
-                if (m_len == 0) {
-                    while (ip < in_len && in[ip] == 0) {
-                        m_len += 255;
-                        ip++;
-                    }
-                    if (ip >= in_len)
-                        return -1;
-                    m_len += 31 + in[ip++];
-                }
-                if (ip + 2 > in_len)
-                    return -1;
-                m_off = 1 + ((in[ip] | ((unsigned)in[ip + 1] << 8)) >> 2);
-                ip += 2;
-                m_len += 2;
-            } else if (t >= 16) {
-                m_off = (t & 8) << 11;
-                m_len = t & 7;
-                if (m_len == 0) {
-                    while (ip < in_len && in[ip] == 0) {
-                        m_len += 255;
-                        ip++;
-                    }
-                    if (ip >= in_len)
-                        return -1;
-                    m_len += 7 + in[ip++];
-                }
-                if (ip + 2 > in_len)
-                    return -1;
-                m_off += (in[ip] | ((unsigned)in[ip + 1] << 8)) >> 2;
-                ip += 2;
-                if (m_off == 0) {
-                    *got = op;
-                    return 0;
-                }
-                m_off += 0x4000;
-                m_len += 2;
-            } else {
-                if (ip >= in_len)
-                    return -1;
-                m_off = 1 + (t >> 2) + ((unsigned)in[ip++] << 2);
-                m_len = 2;
-            }
-copy_match:
-            if (m_off == 0 || m_off > op || op + m_len > out_len)
-                return -1;
-            while (m_len--) {
-                out[op] = out[op - m_off];
-                op++;
-            }
-            t &= 3;
-            if (t == 0)
-                break;
-match_small:
-            if (op + t > out_len || ip + t > in_len)
-                return -1;
-            memcpy(out + op, in + ip, t);
-            op += t;
-            ip += t;
-            if (ip >= in_len)
-                return -1;
-            t = in[ip++];
+        if (m_pos < out || t > (size_t)(op_end - op))
+            return -1;
+        while (t--) {
+            *op = *m_pos;
+            op++;
+            m_pos++;
         }
+match_next:
+        state = next;
+        if (next > (size_t)(ip_end - ip) || next > (size_t)(op_end - op))
+            return -1;
+        memcpy(op, ip, next);
+        op += next;
+        ip += next;
     }
-    *got = op;
-    return 0;
 }
 
 static int lzo_btrfs(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_len, size_t *got)
@@ -836,15 +844,17 @@ static int decompress_extent(unsigned alg, const uint8_t *in, size_t in_len, uin
     }
     if (alg == 2)
         return lzo_btrfs(in, in_len, out, out_len, got);
-#ifdef HAVE_ZSTD
     if (alg == 3) {
-        size_t n = ZSTD_decompress(out, out_len, in, in_len);
+        size_t frame = ZSTD_findFrameCompressedSize(in, in_len);
+        size_t n;
+        if (!ZSTD_isError(frame) && frame > 0 && frame <= in_len)
+            in_len = frame;
+        n = ZSTD_decompress(out, out_len, in, in_len);
         if (ZSTD_isError(n))
             return -1;
         *got = n;
         return 0;
     }
-#endif
     return -1;
 }
 

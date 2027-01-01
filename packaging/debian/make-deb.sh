@@ -16,9 +16,10 @@ Build a Debian package for FallbackMounter.
   $0
   $0 --skip-build   reuse the existing ./fallbackmounter binary
 
-The package is a static binary. Runtime needs the Linux kernel interfaces
-FUSE, NBD, device-mapper, and bind mounts. Filesystem contents and volume
-readers are inside the program.
+The package is built on this machine. Runtime package dependencies are empty.
+Runtime needs the Linux kernel interfaces FUSE, NBD, device-mapper, and bind
+mounts. Filesystem contents and volume readers are inside the program.
+A hyphen in the program version becomes ~ in the Debian version.
 
 Environment:
   OUTDIR   default: $ROOT/dist
@@ -71,7 +72,9 @@ if [[ "$upstream" == *_* ]]; then
 	rest=${rest//-/.}
 	DEBVER="${upstream%%_*}+${rest}-1"
 elif [[ "$upstream" == *-* ]]; then
-	DEBVER="${upstream//-/~}-1"
+	# A bare ~ in the replacement is expanded to $HOME.
+	tilde='~'
+	DEBVER="${upstream//-/$tilde}-1"
 else
 	DEBVER="${upstream}-1"
 fi
@@ -118,10 +121,10 @@ Installed-Size: $SIZE
 Description: Read-only mounter for raw disks, block devices, and forensic images
  FallbackMounter mounts each volume on its own path. The raw image and
  the info files sit beside those mounts.
- The binary is statically linked and carries the filesystem, crypto,
- compression, archive, and volume readers. Runtime needs the Linux
- kernel: FUSE, NBD, device-mapper, and bind mounts. Mount, export, and
- unmount need root.
+ The binary carries the filesystem, crypto, compression, archive, and
+ volume readers. A static C library is used when it is present. Runtime
+ needs the Linux kernel: FUSE, NBD, device-mapper, and bind mounts.
+ Mount, export, and unmount need root.
 EOF
 chmod 644 "$DEST/DEBIAN/control"
 

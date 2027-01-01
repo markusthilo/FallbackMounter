@@ -1,5 +1,10 @@
 #include "internal.h"
 
+#include <fcntl.h>
+#include <linux/loop.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
@@ -181,10 +186,19 @@ int fm_loop_attach(const char *file, uint64_t offset, uint64_t sizelimit, int se
 
 int fm_loop_detach(const char *dev)
 {
-    char *argv[] = {"losetup", "-d", (char *)dev, NULL};
+    int fd;
+
     if (!dev || strncmp(dev, "/dev/loop", 9) != 0)
         return 0;
-    return fm_exec_ok(argv, NULL, NULL, 0);
+    fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    if (ioctl(fd, LOOP_CLR_FD, 0) != 0) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
 }
 
 int fm_loop_is_ro(const char *dev)

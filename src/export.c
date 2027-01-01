@@ -1,14 +1,18 @@
 #include "internal.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -18,7 +22,8 @@ static int worker_count(void);
 static void say(const char *line);
 static void note(const fm_mount_opts *opt, const char *line);
 static int ewf_leaf(const char *name, const char **leaf);
-static int export_pair(const char *dest, const char *name, char *content, size_t clen, char *meta, size_t mlen);
+static int export_pair(const char *stage, const char *dest, const char *name, char *content, size_t clen,
+                       char *catalog, size_t catlen);
 static int volumes_file(const char *stage, char *out, size_t outlen);
 static int opened_content_dir(const char *parent, const char *name);
 static int make_export_dir(const char *path);
@@ -55,11 +60,25 @@ struct src_ops {
     void (*meta)(void *ctx, const char *rel, FILE *fp);
 };
 
+struct path_map {
+    char *orig;
+    char *stored;
+};
+
+struct id_map {
+    char *dest;
+    char *catalog;
+};
+
 struct ex {
     const char *volume;
     const char *fstype;
     char content[FM_PATH_MAX];
-    char meta[FM_PATH_MAX];
+    char catalog[FM_PATH_MAX];
+    char dest_root[FM_PATH_MAX];
+    struct path_map *maps;
+    int nmaps;
+    int cmaps;
     struct link_slot *links;
     int nlinks;
     int clinks;
@@ -119,6 +138,368 @@ static int join_under(const char *root, const char *rel, char *out, size_t outle
     return n > 0 && (size_t)n < outlen ? 0 : -1;
 }
 
+static int tgt_restricted;
+static int tgt_nocase;
+static long tgt_namemax = 255;
+static __thread char nest_prefix[FM_PATH_MAX];
+static char export_root[FM_PATH_MAX];
+static struct id_map *ids;
+static int nids;
+static int cids;
+static pthread_mutex_t id_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int name_eq(const char *a, const char *b)
+{
+    return tgt_nocase ? strcasecmp(a, b) == 0 : strcmp(a, b) == 0;
+}
+
+static void probe_target(const char *dest)
+{
+    char probe[FM_PATH_MAX];
+    struct stat st;
+    long namemax;
+
+    tgt_restricted = 0;
+    tgt_nocase = 0;
+    tgt_namemax = 255;
+    namemax = pathconf(dest, _PC_NAME_MAX);
+    if (namemax > 0 && namemax < tgt_namemax)
+        tgt_namemax = namemax;
+    if (snprintf(probe, sizeof probe, "%s/.fm-name-probe*", dest) < (int)sizeof probe) {
+        int fd = open(probe, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0)
+            tgt_restricted = 1;
+        else {
+            close(fd);
+            unlink(probe);
+        }
+    }
+    if (snprintf(probe, sizeof probe, "%s/.fm-Case", dest) < (int)sizeof probe) {
+        int fd = open(probe, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            char other[FM_PATH_MAX];
+            close(fd);
+            if (snprintf(other, sizeof other, "%s/.fm-case", dest) < (int)sizeof other &&
+                lstat(other, &st) == 0)
+                tgt_nocase = 1;
+            unlink(probe);
+        }
+    }
+}
+
+static int reserved_dos(const char *name)
+{
+    char stem[16];
+    size_t n = 0;
+    size_t i;
+
+    for (i = 0; name[i] && name[i] != '.' && n + 1 < sizeof stem; i++)
+        stem[n++] = (char)toupper((unsigned char)name[i]);
+    stem[n] = '\0';
+    if (strcmp(stem, "CON") == 0 || strcmp(stem, "PRN") == 0 || strcmp(stem, "AUX") == 0 ||
+        strcmp(stem, "NUL") == 0)
+        return 1;
+    if (n == 4 && (strncmp(stem, "COM", 3) == 0 || strncmp(stem, "LPT", 3) == 0) && stem[3] >= '1' &&
+        stem[3] <= '9')
+        return 1;
+    return 0;
+}
+
+static void fit_name(const char *in, char *out, size_t outlen)
+{
+    size_t j = 0;
+    size_t i;
+    size_t limit = outlen > 1 ? outlen - 1 : 0;
+
+    if ((long)limit > tgt_namemax)
+        limit = (size_t)tgt_namemax;
+    if (!in)
+        in = "";
+    for (i = 0; in[i] && j < limit; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c < 0x20 || c == '/' || c == '\\' ||
+            (tgt_restricted && (c == '<' || c == '>' || c == ':' || c == '"' || c == '|' || c == '?' ||
+                                c == '*')))
+            out[j++] = '_';
+        else
+            out[j++] = (char)c;
+    }
+    if (tgt_restricted) {
+        while (j > 0 && (out[j - 1] == ' ' || out[j - 1] == '.'))
+            j--;
+    }
+    out[j] = '\0';
+    if (!out[0] || strcmp(out, ".") == 0 || strcmp(out, "..") == 0)
+        snprintf(out, outlen, "_");
+    if (tgt_restricted && reserved_dos(out)) {
+        size_t n = strlen(out);
+        if (n + 1 < outlen && n < limit)
+            out[n] = '_', out[n + 1] = '\0';
+        else if (n > 0)
+            out[n - 1] = '_';
+    }
+}
+
+static int map_put(struct path_map **maps, int *n, int *cap, const char *orig, const char *stored)
+{
+    struct path_map *nv;
+    char *o;
+    char *s;
+
+    if (*n == *cap) {
+        int next = *cap ? *cap * 2 : 32;
+        nv = realloc(*maps, (size_t)next * sizeof *nv);
+        if (!nv)
+            return -1;
+        *maps = nv;
+        *cap = next;
+    }
+    o = strdup(orig ? orig : "");
+    s = strdup(stored ? stored : "");
+    if (!o || !s) {
+        free(o);
+        free(s);
+        return -1;
+    }
+    (*maps)[*n].orig = o;
+    (*maps)[*n].stored = s;
+    (*n)++;
+    return 0;
+}
+
+static const char *map_get(const struct path_map *maps, int n, const char *orig)
+{
+    int i;
+    if (!orig)
+        orig = "";
+    for (i = 0; i < n; i++) {
+        if (strcmp(maps[i].orig, orig) == 0)
+            return maps[i].stored;
+    }
+    return NULL;
+}
+
+static void free_maps(struct ex *ex)
+{
+    int i;
+    for (i = 0; i < ex->nmaps; i++) {
+        free(ex->maps[i].orig);
+        free(ex->maps[i].stored);
+    }
+    free(ex->maps);
+    ex->maps = NULL;
+    ex->nmaps = 0;
+    ex->cmaps = 0;
+}
+
+static void remember_id(const char *dest, const char *catalog)
+{
+    struct id_map *nv;
+    char *d;
+    char *c;
+
+    if (!dest || !catalog)
+        return;
+    pthread_mutex_lock(&id_mu);
+    if (nids == cids) {
+        int next = cids ? cids * 2 : 64;
+        nv = realloc(ids, (size_t)next * sizeof *nv);
+        if (!nv) {
+            pthread_mutex_unlock(&id_mu);
+            return;
+        }
+        ids = nv;
+        cids = next;
+    }
+    d = strdup(dest);
+    c = strdup(catalog);
+    if (d && c) {
+        ids[nids].dest = d;
+        ids[nids].catalog = c;
+        nids++;
+    } else {
+        free(d);
+        free(c);
+    }
+    pthread_mutex_unlock(&id_mu);
+}
+
+static int catalog_of_dest(const char *dest, char *out, size_t outlen)
+{
+    int i;
+    int found = -1;
+
+    pthread_mutex_lock(&id_mu);
+    for (i = 0; i < nids; i++) {
+        if (strcmp(ids[i].dest, dest) == 0) {
+            found = i;
+            break;
+        }
+    }
+    if (found < 0) {
+        pthread_mutex_unlock(&id_mu);
+        return -1;
+    }
+    if (snprintf(out, outlen, "%s", ids[found].catalog) >= (int)outlen) {
+        pthread_mutex_unlock(&id_mu);
+        return -1;
+    }
+    pthread_mutex_unlock(&id_mu);
+    return 0;
+}
+
+static void free_ids(void)
+{
+    int i;
+    pthread_mutex_lock(&id_mu);
+    for (i = 0; i < nids; i++) {
+        free(ids[i].dest);
+        free(ids[i].catalog);
+    }
+    free(ids);
+    ids = NULL;
+    nids = 0;
+    cids = 0;
+    pthread_mutex_unlock(&id_mu);
+}
+
+static int parent_rel(const char *rel, char *out, size_t outlen)
+{
+    const char *slash;
+    size_t n;
+
+    if (!rel || !rel[0]) {
+        out[0] = '\0';
+        return 0;
+    }
+    slash = strrchr(rel, '/');
+    if (!slash) {
+        out[0] = '\0';
+        return 0;
+    }
+    n = (size_t)(slash - rel);
+    if (n + 1 > outlen)
+        return -1;
+    memcpy(out, rel, n);
+    out[n] = '\0';
+    return 0;
+}
+
+static int stored_parent(struct ex *ex, const char *rel, char *out, size_t outlen)
+{
+    char parent[FM_PATH_MAX];
+    const char *stored;
+
+    if (parent_rel(rel, parent, sizeof parent) != 0)
+        return -1;
+    if (!parent[0])
+        return snprintf(out, outlen, "%s", ex->content) < (int)outlen ? 0 : -1;
+    stored = map_get(ex->maps, ex->nmaps, parent);
+    if (!stored)
+        return -1;
+    return join_under(ex->content, stored, out, outlen);
+}
+
+static int name_taken(const char *dir, const char *name)
+{
+    DIR *d;
+    struct dirent *de;
+
+    d = opendir(dir);
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL) {
+        if (name_eq(de->d_name, name)) {
+            closedir(d);
+            return 1;
+        }
+    }
+    closedir(d);
+    return 0;
+}
+
+static int claim_stored(struct ex *ex, const char *rel, const char *name, char *dest, size_t destlen)
+{
+    char parent[FM_PATH_MAX];
+    char fitted[FM_NAME_MAX];
+    char candidate[FM_NAME_MAX];
+    char stored_rel[FM_PATH_MAX];
+    const char *pstored;
+    char prel[FM_PATH_MAX];
+    int n;
+
+    if (stored_parent(ex, rel, parent, sizeof parent) != 0)
+        return -1;
+    fit_name(name, fitted, sizeof fitted);
+    snprintf(candidate, sizeof candidate, "%s", fitted);
+    for (n = 2; name_taken(parent, candidate); n++) {
+        if (snprintf(candidate, sizeof candidate, "%s~%d", fitted, n) >= (int)sizeof candidate)
+            return -1;
+        if ((long)strlen(candidate) > tgt_namemax) {
+            size_t cut = strlen(fitted);
+            while (cut > 1 && (long)(cut + 8) > tgt_namemax)
+                cut--;
+            fitted[cut] = '\0';
+            snprintf(candidate, sizeof candidate, "%s~%d", fitted, n);
+        }
+        if (n > 100000)
+            return -1;
+    }
+    if (snprintf(dest, destlen, "%s/%s", parent, candidate) >= (int)destlen)
+        return -1;
+    if (parent_rel(rel, prel, sizeof prel) != 0)
+        return -1;
+    pstored = prel[0] ? map_get(ex->maps, ex->nmaps, prel) : "";
+    if (prel[0] && !pstored)
+        return -1;
+    if (!pstored[0])
+        snprintf(stored_rel, sizeof stored_rel, "%s", candidate);
+    else if (snprintf(stored_rel, sizeof stored_rel, "%s/%s", pstored, candidate) >= (int)sizeof stored_rel)
+        return -1;
+    if (map_put(&ex->maps, &ex->nmaps, &ex->cmaps, rel, stored_rel) != 0)
+        return -1;
+    return 0;
+}
+
+static int dest_of(struct ex *ex, const char *rel, char *out, size_t outlen)
+{
+    const char *stored;
+
+    if (!rel || !rel[0])
+        return snprintf(out, outlen, "%s", ex->content) < (int)outlen ? 0 : -1;
+    stored = map_get(ex->maps, ex->nmaps, rel);
+    if (!stored)
+        return -1;
+    return join_under(ex->content, stored, out, outlen);
+}
+
+static int catalog_join(const char *base, const char *rel, char *out, size_t outlen)
+{
+    int n;
+
+    if (!rel || !rel[0])
+        n = snprintf(out, outlen, "%s", base ? base : "");
+    else
+        n = snprintf(out, outlen, "%s/%s", base ? base : "", rel);
+    return n > 0 && (size_t)n < outlen ? 0 : -1;
+}
+
+static int exported_of(struct ex *ex, const char *rel, char *out, size_t outlen)
+{
+    char full[FM_PATH_MAX];
+    size_t n;
+
+    if (dest_of(ex, rel, full, sizeof full) != 0)
+        return -1;
+    n = strlen(export_root[0] ? export_root : ex->dest_root);
+    if (n && strncmp(full, export_root[0] ? export_root : ex->dest_root, n) == 0 &&
+        (full[n] == '/' || full[n] == '\0')) {
+        const char *rest = full[n] == '/' ? full + n + 1 : full + n;
+        return snprintf(out, outlen, "%s", rest) < (int)outlen ? 0 : -1;
+    }
+    return snprintf(out, outlen, "%s", full) < (int)outlen ? 0 : -1;
+}
+
 static int child_rel(const char *rel, const char *name, char *out, size_t outlen)
 {
     int n;
@@ -127,27 +508,6 @@ static int child_rel(const char *rel, const char *name, char *out, size_t outlen
     else
         n = snprintf(out, outlen, "%s", name);
     return n > 0 && (size_t)n < outlen ? 0 : -1;
-}
-
-static void json_escape(FILE *fp, const char *s)
-{
-    const unsigned char *p = (const unsigned char *)(s ? s : "");
-    fputc('"', fp);
-    for (; *p; p++) {
-        if (*p == '"' || *p == '\\')
-            fprintf(fp, "\\%c", *p);
-        else if (*p == '\n')
-            fputs("\\n", fp);
-        else if (*p == '\r')
-            fputs("\\r", fp);
-        else if (*p == '\t')
-            fputs("\\t", fp);
-        else if (*p < 0x20)
-            fprintf(fp, "\\u%04x", *p);
-        else
-            fputc(*p, fp);
-    }
-    fputc('"', fp);
 }
 
 static const char *kind_name(mode_t mode)
@@ -210,92 +570,95 @@ static void settle_node(const char *path, const struct stat *st, int symlink_nod
 {
     struct timespec ts[2];
     stamp_of(st, ts);
-    own_path(path, S_ISDIR(st->st_mode), symlink_node);
+    if (!symlink_node) {
+        if (chmod(path, st->st_mode & 07777) != 0)
+            chmod(path, S_ISDIR(st->st_mode) ? 0755 : 0644);
+        else if (S_ISDIR(st->st_mode))
+            chmod(path, (st->st_mode & 07777) | 0700);
+    }
+    lchown(path, st->st_uid, st->st_gid);
     utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW);
 }
 
 static void settle_fd(int fd, const struct stat *st)
 {
     struct timespec ts[2];
-    uid_t uid;
-    gid_t gid;
-    fm_invoking_user(&uid, &gid);
     stamp_of(st, ts);
-    fchown(fd, uid, gid);
-    fchmod(fd, 0644);
+    if (fchmod(fd, st->st_mode & 07777) != 0)
+        fchmod(fd, 0644);
+    fchown(fd, st->st_uid, st->st_gid);
     futimens(fd, ts);
-}
-
-static void original_path(const char *rel, char *out, size_t outlen)
-{
-    int n;
-    if (!rel || !rel[0])
-        n = snprintf(out, outlen, "/");
-    else
-        n = snprintf(out, outlen, "/%s", rel);
-    if (n < 0 || (size_t)n >= outlen)
-        snprintf(out, outlen, "/");
 }
 
 static int write_meta(struct ex *ex, struct src_ops *src, const char *rel, const char *name, const struct stat *st,
                       const char *link, const char *error, const struct hash_note *hash)
 {
+    struct fm_catalog_row row;
     char path[FM_PATH_MAX];
-    char orig[FM_PATH_MAX];
+    char exported[FM_PATH_MAX];
+    char dest[FM_PATH_MAX];
+    char *meta = NULL;
+    size_t metalen = 0;
     FILE *fp;
-    if (join_under(ex->meta, rel, path, sizeof path) != 0)
+    const char *leaf = name;
+
+    if (!st)
         return -1;
-    fp = fopen(path, "wx");
-    if (!fp)
+    if (catalog_join(ex->catalog, rel, path, sizeof path) != 0)
         return -1;
-    original_path(rel, orig, sizeof orig);
-    fprintf(fp, "{\n  \"volume\": ");
-    json_escape(fp, ex->volume);
-    fprintf(fp, ",\n  \"path\": ");
-    json_escape(fp, orig);
-    fprintf(fp, ",\n  \"name\": ");
-    json_escape(fp, name ? name : "");
-    fprintf(fp,
-            ",\n  \"type\": \"%s\",\n  \"mode\": \"%06o\",\n  \"permissions\": \"%04o\",\n  \"uid\": %llu,\n  \"gid\": %llu,\n",
-            kind_name(st->st_mode), (unsigned)st->st_mode & 0777777u, (unsigned)st->st_mode & 07777u,
-            (unsigned long long)st->st_uid, (unsigned long long)st->st_gid);
-    fprintf(fp, "  \"size\": %llu,\n  \"nlink\": %llu,\n  \"inode\": %llu,\n  \"rdev\": %llu,\n",
-            (unsigned long long)st->st_size, (unsigned long long)st->st_nlink, (unsigned long long)st->st_ino,
-            (unsigned long long)st->st_rdev);
-    fprintf(fp, "  \"blocks\": %llu,\n  \"blksize\": %llu,\n", (unsigned long long)st->st_blocks,
-            (unsigned long long)st->st_blksize);
-    fprintf(fp, "  \"atime\": %lld,\n  \"atime_nsec\": %ld,\n  \"mtime\": %lld,\n  \"mtime_nsec\": %ld,\n",
-            (long long)st->st_atim.tv_sec, st->st_atim.tv_nsec, (long long)st->st_mtim.tv_sec, st->st_mtim.tv_nsec);
-    fprintf(fp, "  \"ctime\": %lld,\n  \"ctime_nsec\": %ld,\n", (long long)st->st_ctim.tv_sec, st->st_ctim.tv_nsec);
-    fprintf(fp, "  \"hash_limit\": %llu,\n", (unsigned long long)ex->max_hash);
+    if (exported_of(ex, rel, exported, sizeof exported) != 0)
+        snprintf(exported, sizeof exported, "%s", path);
+    if (dest_of(ex, rel, dest, sizeof dest) == 0)
+        remember_id(dest, path);
+    if (!leaf || !leaf[0]) {
+        const char *slash = strrchr(path, '/');
+        leaf = slash ? slash + 1 : path;
+    }
+    fp = open_memstream(&meta, &metalen);
+    if (fp) {
+        if (src && src->meta)
+            src->meta(src->ctx, rel ? rel : "", fp);
+        else
+            fprintf(fp, "{\"fstype\":\"%s\"}", ex->fstype ? ex->fstype : "");
+        fclose(fp);
+    }
+    memset(&row, 0, sizeof row);
+    row.path = path;
+    row.exported = exported;
+    row.volume = ex->volume;
+    row.filesystem = ex->fstype;
+    row.name = leaf;
+    row.type = kind_name(st->st_mode);
+    row.have_stat = 1;
+    row.mode = (unsigned)st->st_mode & 0777777u;
+    row.permissions = (unsigned)st->st_mode & 07777u;
+    row.uid = (unsigned long long)st->st_uid;
+    row.gid = (unsigned long long)st->st_gid;
+    row.size = (unsigned long long)st->st_size;
+    row.nlink = (unsigned long long)st->st_nlink;
+    row.inode = (unsigned long long)st->st_ino;
+    row.rdev = (unsigned long long)st->st_rdev;
+    row.blocks = (unsigned long long)st->st_blocks;
+    row.blksize = (unsigned long long)st->st_blksize;
+    row.atime = (long long)st->st_atim.tv_sec;
+    row.atime_nsec = st->st_atim.tv_nsec;
+    row.mtime = (long long)st->st_mtim.tv_sec;
+    row.mtime_nsec = st->st_mtim.tv_nsec;
+    row.ctime = (long long)st->st_ctim.tv_sec;
+    row.ctime_nsec = st->st_ctim.tv_nsec;
+    row.have_hash_limit = 1;
+    row.hash_limit = ex->max_hash;
     if (hash && hash->hashed && hash->md5 && hash->sha1) {
-        fprintf(fp, "  \"md5\": \"%s\",\n  \"sha1\": \"%s\"", hash->md5, hash->sha1);
-    } else {
-        fprintf(fp, "  \"md5\": null,\n  \"sha1\": null");
-        if (hash && hash->skip && hash->skip[0]) {
-            fprintf(fp, ",\n  \"hash_skipped\": ");
-            json_escape(fp, hash->skip);
-        }
+        row.md5 = hash->md5;
+        row.sha1 = hash->sha1;
+    } else if (hash && hash->skip && hash->skip[0]) {
+        row.hash_skipped = hash->skip;
     }
-    if (link) {
-        fprintf(fp, ",\n  \"link\": ");
-        json_escape(fp, link);
-    }
-    if (error && error[0]) {
-        fprintf(fp, ",\n  \"error\": ");
-        json_escape(fp, error);
-    }
-    fprintf(fp, ",\n  \"filesystem\": ");
-    if (src && src->meta)
-        src->meta(src->ctx, rel ? rel : "", fp);
-    else
-        fprintf(fp, "{\"fstype\":\"%s\"}", ex->fstype ? ex->fstype : "");
-    fprintf(fp, "\n}\n");
-    if (fclose(fp) != 0) {
-        unlink(path);
-        return -1;
-    }
-    settle_node(path, st, 0);
+    row.link = link;
+    row.error = error;
+    row.fs_meta = meta;
+    fm_catalog_put(&row);
+    free(meta);
     return 0;
 }
 
@@ -430,17 +793,19 @@ static int export_dir(struct ex *ex, struct src_ops *src, const char *rel, const
 {
     struct name_list ns;
     char content[FM_PATH_MAX];
-    char meta[FM_PATH_MAX];
     int i;
     int rc = 0;
 
     memset(&ns, 0, sizeof ns);
     if (rel[0]) {
-        if (join_under(ex->content, rel, content, sizeof content) != 0 ||
-            join_under(ex->meta, rel, meta, sizeof meta) != 0)
+        const char *leaf = strrchr(rel, '/');
+        leaf = leaf ? leaf + 1 : rel;
+        if (claim_stored(ex, rel, leaf, content, sizeof content) != 0)
             return -1;
-        if (make_export_dir(content) != 0 || make_export_dir(meta) != 0)
+        if (make_export_dir(content) != 0)
             return -1;
+    } else if (snprintf(content, sizeof content, "%s", ex->content) >= (int)sizeof content) {
+        return -1;
     }
     if (src->readdir(src->ctx, rel, name_add, &ns) != 0)
         rc = -1;
@@ -454,13 +819,9 @@ static int export_dir(struct ex *ex, struct src_ops *src, const char *rel, const
             ex->skipped++;
     }
     name_free(&ns);
-    if (rel[0]) {
-        settle_node(content, st, 0);
-        settle_node(meta, st, 0);
-    } else {
-        settle_node(ex->content, st, 0);
-        settle_node(ex->meta, st, 0);
-    }
+    settle_node(content, st, 0);
+    write_meta(ex, src, rel, rel[0] ? strrchr(rel, '/') ? strrchr(rel, '/') + 1 : rel : ex->volume, st, NULL, NULL,
+               NULL);
     ex->directories++;
     return rc;
 }
@@ -507,7 +868,7 @@ static int export_node(struct ex *ex, struct src_ops *src, const char *rel, cons
     }
     if (S_ISDIR(st.st_mode))
         return export_dir(ex, src, rel, &st, depth);
-    if (join_under(ex->content, rel, dest, sizeof dest) != 0) {
+    if (claim_stored(ex, rel, name, dest, sizeof dest) != 0) {
         ex->skipped++;
         return 0;
     }
@@ -523,8 +884,23 @@ static int export_node(struct ex *ex, struct src_ops *src, const char *rel, cons
         }
         hash_bytes(target, strlen(target), ex->max_hash, &hn, md5, sha1);
         if (symlink(target, dest) != 0) {
-            write_meta(ex, src, rel, name, &st, target, "cannot create symlink", &hn);
-            ex->skipped++;
+            int fd = open(dest, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+            if (fd < 0) {
+                write_meta(ex, src, rel, name, &st, target, "cannot create symlink", &hn);
+                ex->skipped++;
+                return 0;
+            }
+            if (write(fd, target, strlen(target)) < 0) {
+                close(fd);
+                unlink(dest);
+                write_meta(ex, src, rel, name, &st, target, "cannot create symlink", &hn);
+                ex->skipped++;
+                return 0;
+            }
+            settle_fd(fd, &st);
+            close(fd);
+            write_meta(ex, src, rel, name, &st, target, "symlink stored as a file", &hn);
+            ex->links_n++;
             return 0;
         }
         settle_node(dest, &st, 1);
@@ -536,9 +912,22 @@ static int export_node(struct ex *ex, struct src_ops *src, const char *rel, cons
         prev = st.st_nlink > 1 ? seen_link(ex, st.st_ino) : NULL;
         if (prev) {
             if (link(prev->path, dest) != 0) {
-                hn.skip = (uint64_t)st.st_size > ex->max_hash ? "larger than the hash limit" : "no file contents";
-                write_meta(ex, src, rel, name, &st, NULL, "cannot create hard link", &hn);
-                ex->skipped++;
+                rc = copy_bytes(ex, src, rel, &st, dest, &hashed, md5, sha1);
+                if (rc != 0) {
+                    hn.skip = (uint64_t)st.st_size > ex->max_hash ? "larger than the hash limit" : "no file contents";
+                    write_meta(ex, src, rel, name, &st, NULL, "cannot create hard link", &hn);
+                    ex->skipped++;
+                    return 0;
+                }
+                if (hashed) {
+                    hn.hashed = 1;
+                    hn.md5 = md5;
+                    hn.sha1 = sha1;
+                } else {
+                    hn.skip = "larger than the hash limit";
+                }
+                write_meta(ex, src, rel, name, &st, NULL, "hard link stored as a copy", &hn);
+                ex->files++;
                 return 0;
             }
             if (prev->hashed) {
@@ -711,8 +1100,19 @@ static void dir_release(void *ctx, uint64_t fh)
 
 static int export_tree(struct ex *ex, struct src_ops *src)
 {
-    if (make_export_dir(ex->content) != 0 || make_export_dir(ex->meta) != 0)
+    char parent[FM_PATH_MAX];
+    char *slash;
+
+    snprintf(parent, sizeof parent, "%s", ex->content);
+    slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = '\0';
+        if (fm_mkdir_p(parent, 0755) != 0)
+            return -1;
+    }
+    if (make_export_dir(ex->content) != 0)
         return -1;
+    map_put(&ex->maps, &ex->nmaps, &ex->cmaps, "", "");
     return export_node(ex, src, "", ex->volume, 0);
 }
 
@@ -753,7 +1153,7 @@ static int export_dirsrc(struct ex *ex, const char *root)
     return export_tree(ex, &ops);
 }
 
-static int volumes_file(const char *stage, char *out, size_t outlen)
+static int session_dir(const char *stage, char *out, size_t outlen)
 {
     fm_session_info info[64];
     char resolved[FM_PATH_MAX];
@@ -767,9 +1167,50 @@ static int volumes_file(const char *stage, char *out, size_t outlen)
         int wr;
         if (strcmp(info[i].mountpoint, needle) != 0)
             continue;
-        wr = snprintf(out, outlen, "%s/%s/volumes", fm_state_root(), info[i].id);
+        wr = snprintf(out, outlen, "%s/%s", fm_state_root(), info[i].id);
         return wr > 0 && (size_t)wr < outlen ? 0 : -1;
     }
+    return -1;
+}
+
+static int volumes_file(const char *stage, char *out, size_t outlen)
+{
+    char dir[FM_PATH_MAX];
+    int wr;
+    if (session_dir(stage, dir, sizeof dir) != 0)
+        return -1;
+    wr = snprintf(out, outlen, "%s/volumes", dir);
+    return wr > 0 && (size_t)wr < outlen ? 0 : -1;
+}
+
+static int stem_of_md5(const char *stage, const char *md5, char *out, size_t outlen)
+{
+    char dir[FM_PATH_MAX];
+    char path[FM_PATH_MAX];
+    FILE *f;
+    char line[FM_PATH_MAX + 80];
+
+    if (session_dir(stage, dir, sizeof dir) != 0)
+        return -1;
+    if (snprintf(path, sizeof path, "%s/stems", dir) >= (int)sizeof path)
+        return -1;
+    f = fopen(path, "r");
+    if (!f)
+        return -1;
+    while (fgets(line, sizeof line, f)) {
+        char *tab = strchr(line, '\t');
+        if (!tab)
+            continue;
+        *tab = '\0';
+        if (md5 && md5[0] && strcmp(line, md5) != 0 && strcmp(line, "-") != 0)
+            continue;
+        tab++;
+        tab[strcspn(tab, "\n")] = '\0';
+        snprintf(out, outlen, "%s", tab[0] ? tab : "image");
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
     return -1;
 }
 
@@ -787,7 +1228,20 @@ static void grant_tree(const char *path)
         return;
     ts[0] = st.st_atim;
     ts[1] = st.st_mtim;
-    own_path(path, S_ISDIR(st.st_mode), S_ISLNK(st.st_mode));
+    {
+        uid_t uid;
+        gid_t gid;
+        fm_invoking_user(&uid, &gid);
+        if (st.st_uid != uid) {
+            mode_t mode = st.st_mode & 07777;
+            if (S_ISDIR(st.st_mode))
+                mode |= 0005;
+            else if (!S_ISLNK(st.st_mode))
+                mode |= 0004;
+            if (!S_ISLNK(st.st_mode) && mode != (st.st_mode & 07777))
+                chmod(path, mode);
+        }
+    }
     utimensat(AT_FDCWD, path, ts, S_ISLNK(st.st_mode) ? AT_SYMLINK_NOFOLLOW : 0);
     if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode))
         return;
@@ -941,52 +1395,80 @@ static int split_tabs(char *line, char **fields, int nfields)
     return n;
 }
 
-static int write_carved_meta(const char *meta_dir, const char *file, uint64_t offset, uint64_t length, const char *how,
-                             const char *puid, const char *format, const char *version, uint64_t max_hash, int hashed,
-                             const char *md5, const char *sha1, const char *skip)
+static int write_carved_meta(const char *catalog_base, const char *content, const char *dest_root, const char *file,
+                             uint64_t offset, uint64_t length, const char *how, const char *puid, const char *format,
+                             const char *version, uint64_t max_hash, int hashed, const char *md5, const char *sha1,
+                             const char *skip, const char *error)
 {
+    struct fm_catalog_row row;
+    struct stat st;
     char path[FM_PATH_MAX];
-    FILE *fp;
-    if (snprintf(path, sizeof path, "%s/%s", meta_dir, file) >= (int)sizeof path)
+    char exported[FM_PATH_MAX];
+    char full[FM_PATH_MAX];
+    size_t n;
+
+    if (catalog_join(catalog_base, file, path, sizeof path) != 0)
         return -1;
-    fp = fopen(path, "wx");
-    if (!fp)
+    if (snprintf(full, sizeof full, "%s/%s", content, file) >= (int)sizeof full)
         return -1;
-    fprintf(fp, "{\n  \"volume\": ");
-    json_escape(fp, "carved");
-    fprintf(fp, ",\n  \"name\": ");
-    json_escape(fp, file);
-    fprintf(fp, ",\n  \"size\": %llu,\n  \"offset\": %llu,\n  \"length\": %llu,\n  \"how\": ",
-            (unsigned long long)length, (unsigned long long)offset, (unsigned long long)length);
-    json_escape(fp, how ? how : "");
-    fprintf(fp, ",\n  \"puid\": ");
-    json_escape(fp, puid ? puid : "");
-    fprintf(fp, ",\n  \"format\": ");
-    json_escape(fp, format ? format : "");
-    fprintf(fp, ",\n  \"pronom\": ");
-    json_escape(fp, version ? version : "");
-    fprintf(fp, ",\n  \"hash_limit\": %llu,\n", (unsigned long long)max_hash);
-    if (hashed && md5 && sha1)
-        fprintf(fp, "  \"md5\": \"%s\",\n  \"sha1\": \"%s\"\n}\n", md5, sha1);
-    else {
-        fprintf(fp, "  \"md5\": null,\n  \"sha1\": null");
-        if (skip && skip[0]) {
-            fprintf(fp, ",\n  \"hash_skipped\": ");
-            json_escape(fp, skip);
-        }
-        fprintf(fp, "\n}\n");
+    if (export_root[0])
+        dest_root = export_root;
+    n = dest_root ? strlen(dest_root) : 0;
+    if (n && strncmp(full, dest_root, n) == 0 && full[n] == '/')
+        snprintf(exported, sizeof exported, "%s", full + n + 1);
+    else
+        snprintf(exported, sizeof exported, "%s", full);
+    remember_id(full, path);
+    memset(&row, 0, sizeof row);
+    row.path = path;
+    row.exported = exported;
+    row.volume = "carved";
+    row.name = file;
+    row.type = "carved";
+    row.have_carve = 1;
+    row.size = length;
+    row.offset = (long long)offset;
+    row.length = (long long)length;
+    row.how = how;
+    row.puid = puid;
+    row.format = format;
+    row.pronom = version;
+    row.have_hash_limit = 1;
+    row.hash_limit = max_hash;
+    if (lstat(full, &st) == 0) {
+        row.have_stat = 1;
+        row.mode = (unsigned)st.st_mode & 0777777u;
+        row.permissions = (unsigned)st.st_mode & 07777u;
+        row.uid = (unsigned long long)st.st_uid;
+        row.gid = (unsigned long long)st.st_gid;
+        row.size = (unsigned long long)st.st_size;
+        row.nlink = (unsigned long long)st.st_nlink;
+        row.inode = (unsigned long long)st.st_ino;
+        row.rdev = (unsigned long long)st.st_rdev;
+        row.blocks = (unsigned long long)st.st_blocks;
+        row.blksize = (unsigned long long)st.st_blksize;
+        row.atime = (long long)st.st_atim.tv_sec;
+        row.atime_nsec = st.st_atim.tv_nsec;
+        row.mtime = (long long)st.st_mtim.tv_sec;
+        row.mtime_nsec = st.st_mtim.tv_nsec;
+        row.ctime = (long long)st.st_ctim.tv_sec;
+        row.ctime_nsec = st.st_ctim.tv_nsec;
     }
-    if (fclose(fp) != 0) {
-        unlink(path);
-        return -1;
+    if (hashed && md5 && md5[0] && sha1 && sha1[0]) {
+        row.md5 = md5;
+        row.sha1 = sha1;
+    } else if (skip && skip[0]) {
+        row.hash_skipped = skip;
     }
+    row.error = error;
+    fm_catalog_put(&row);
     return 0;
 }
 
 /* Carve writes a flat directory plus manifest.tsv. Export keeps the bytes in
  * content-carved and the same names as JSON in meta-carved. */
-static int publish_carved(const char *content, const char *meta, uint64_t max_hash, const char *version, char *err,
-                          size_t errlen)
+static int publish_carved(const char *content, const char *catalog_base, const char *dest_root, uint64_t max_hash,
+                          const char *version, char *err, size_t errlen)
 {
     char manpath[FM_PATH_MAX];
     FILE *fp;
@@ -994,11 +1476,6 @@ static int publish_carved(const char *content, const char *meta, uint64_t max_ha
     size_t cap = 0;
     int rc = 0;
 
-    if (make_export_dir(meta) != 0) {
-        snprintf(err, errlen, "cannot create %s: %s", meta, strerror(errno));
-        say(err);
-        return 0;
-    }
     if (snprintf(manpath, sizeof manpath, "%s/manifest.tsv", content) >= (int)sizeof manpath) {
         say("cannot read the carve manifest: destination path is too long");
         return 0;
@@ -1104,12 +1581,21 @@ static int publish_carved(const char *content, const char *meta, uint64_t max_ha
         }
     }
     for (t = 0; t < nrows; t++) {
+        char src[FM_PATH_MAX];
         char msg[FM_PATH_MAX + 64];
-        if (rows[t].rc != 0)
-            continue;
-        if (write_carved_meta(meta, rows[t].name, rows[t].offset, rows[t].length, rows[t].how, rows[t].puid,
-                              rows[t].format, version, max_hash, rows[t].hashed, rows[t].md5, rows[t].sha1,
-                              rows[t].skip) != 0) {
+        const char *error = NULL;
+        if (!rows[t].hashed && !(rows[t].skip && rows[t].skip[0])) {
+            if (snprintf(src, sizeof src, "%s/%s", content, rows[t].name) >= (int)sizeof src ||
+                hash_file(src, max_hash, &rows[t].hashed, rows[t].md5, rows[t].sha1, &rows[t].skip) != 0) {
+                rows[t].rc = -1;
+                error = "cannot hash carved file";
+            }
+        } else if (rows[t].rc != 0) {
+            error = "cannot hash carved file";
+        }
+        if (write_carved_meta(catalog_base, content, dest_root, rows[t].name, rows[t].offset, rows[t].length,
+                              rows[t].how, rows[t].puid, rows[t].format, version, max_hash, rows[t].hashed,
+                              rows[t].md5, rows[t].sha1, rows[t].skip, error) != 0) {
             snprintf(msg, sizeof msg, "cannot write metadata for %s", rows[t].name);
             say(msg);
         }
@@ -1143,20 +1629,28 @@ static uint64_t export_hash_limit(const fm_mount_opts *opt)
     return opt && opt->max_hash_set ? opt->max_hash : (1024ull * 1024ull * 1024ull);
 }
 
-static int carve_into(const char *source, const char *content, const char *meta, const fm_mount_opts *opt,
-                      const char *sigfile, fm_carve_progress_fn on_progress, void *progress_ctx, fm_export_report *rep,
-                      char *err, size_t errlen)
+static int carve_into(const char *source, const char *content, const char *catalog_base, const char *dest_root,
+                      const fm_mount_opts *opt, const char *sigfile, fm_carve_progress_fn on_progress,
+                      void *progress_ctx, fm_export_report *rep, char *err, size_t errlen)
 {
     fm_carve_report crep;
     char msg[FM_PATH_MAX + 64];
+    char parent[FM_PATH_MAX];
+    char *slash;
 
     memset(&crep, 0, sizeof crep);
+    snprintf(parent, sizeof parent, "%s", content);
+    slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = '\0';
+        fm_mkdir_p(parent, 0755);
+    }
     snprintf(msg, sizeof msg, "carving %s into %s", source, content);
     note(opt, msg);
     err[0] = '\0';
     if (fm_carve(source, content, sigfile, NULL, on_progress, progress_ctx, &crep, opt, err, errlen) != 0)
         return -1;
-    if (publish_carved(content, meta, export_hash_limit(opt), crep.version, err, errlen) != 0)
+    if (publish_carved(content, catalog_base, dest_root, export_hash_limit(opt), crep.version, err, errlen) != 0)
         return -1;
     if (rep) {
         rep->carved_files += crep.files;
@@ -1166,26 +1660,17 @@ static int carve_into(const char *source, const char *content, const char *meta,
     return 0;
 }
 
-static int carved_pair(const char *dest, const char *name, char *content, size_t clen, char *meta, size_t mlen)
+static int carved_pair(const char *stage, const char *dest, const char *name, char *content, size_t clen,
+                       char *catalog, size_t catlen)
 {
-    const char *leaf = NULL;
-    if (ewf_leaf(name, &leaf)) {
-        if (snprintf(content, clen, "%s/%.*s_content_%s_carved", dest, 32, name, leaf) >= (int)clen)
-            return -1;
-        if (snprintf(meta, mlen, "%s/%.*s_meta_%s_carved", dest, 32, name, leaf) >= (int)mlen)
-            return -1;
-        return 0;
-    }
-    if (name && strncmp(name, "span_", 5) == 0 && name[5]) {
-        if (snprintf(content, clen, "%s/span_content_%s_carved", dest, name + 5) >= (int)clen)
-            return -1;
-        if (snprintf(meta, mlen, "%s/span_meta_%s_carved", dest, name + 5) >= (int)mlen)
-            return -1;
-        return 0;
-    }
-    if (snprintf(content, clen, "%s/content-%s-carved", dest, name) >= (int)clen)
+    char volume[FM_PATH_MAX];
+    char base[FM_PATH_MAX];
+
+    if (export_pair(stage, dest, name, volume, sizeof volume, base, sizeof base) != 0)
         return -1;
-    if (snprintf(meta, mlen, "%s/meta-%s-carved", dest, name) >= (int)mlen)
+    if (snprintf(content, clen, "%s.carved", volume) >= (int)clen)
+        return -1;
+    if (snprintf(catalog, catlen, "%s/carved", base) >= (int)catlen)
         return -1;
     return 0;
 }
@@ -1214,7 +1699,7 @@ static int carve_published_volumes(const char *stage, const char *dest, const fm
         char *spec;
         char *tab;
         char content[FM_PATH_MAX];
-        char meta[FM_PATH_MAX];
+        char catalog[FM_PATH_MAX];
         name = line;
         tab = strchr(name, '\t');
         if (!tab)
@@ -1239,12 +1724,12 @@ static int carve_published_volumes(const char *stage, const char *dest, const fm
             *tab = '\0';
         if (!name[0] || !spec[0] || strcmp(kind, "fs") != 0)
             continue;
-        if (carved_pair(dest, name, content, sizeof content, meta, sizeof meta) != 0) {
+        if (carved_pair(stage, dest, name, content, sizeof content, catalog, sizeof catalog) != 0) {
             snprintf(err, errlen, "destination path is too long");
             rc = -1;
             break;
         }
-        if (carve_into(spec, content, meta, opt, sigfile, on_progress, progress_ctx, rep, err, errlen) != 0) {
+        if (carve_into(spec, content, catalog, dest, opt, sigfile, on_progress, progress_ctx, rep, err, errlen) != 0) {
             rc = -1;
             break;
         }
@@ -1276,7 +1761,8 @@ static int carve_unknown_file(const char *path, const fm_mount_opts *opt, const 
                               size_t errlen)
 {
     char content[FM_PATH_MAX];
-    char meta[FM_PATH_MAX];
+    char catalog[FM_PATH_MAX];
+    char base[FM_PATH_MAX];
 
     if (!fm_unknown_container(path))
         return 0;
@@ -1284,11 +1770,13 @@ static int carve_unknown_file(const char *path, const fm_mount_opts *opt, const 
         snprintf(err, errlen, "cannot create a carved directory beside %s", path);
         return -1;
     }
-    if (snprintf(meta, sizeof meta, "%s-meta", content) >= (int)sizeof meta) {
+    if (catalog_of_dest(path, base, sizeof base) != 0)
+        snprintf(base, sizeof base, "%s", path);
+    if (snprintf(catalog, sizeof catalog, "%s/carved", base) >= (int)sizeof catalog) {
         snprintf(err, errlen, "destination path is too long");
         return -1;
     }
-    return carve_into(path, content, meta, opt, sigfile, on_progress, progress_ctx, rep, err, errlen);
+    return carve_into(path, content, catalog, NULL, opt, sigfile, on_progress, progress_ctx, rep, err, errlen);
 }
 
 static int skip_export_dir(const char *name)
@@ -1517,7 +2005,7 @@ static int carve_unknown_volumes(const char *stage, const char *dest, const fm_m
         char *tab;
         char out_root[FM_PATH_MAX];
         char content[FM_PATH_MAX];
-        char meta[FM_PATH_MAX];
+        char catalog[FM_PATH_MAX];
         name = line;
         tab = strchr(name, '\t');
         if (!tab)
@@ -1540,11 +2028,11 @@ static int carve_unknown_volumes(const char *stage, const char *dest, const fm_m
         if (!name[0] || !spec[0] || strcmp(kind, "fs") != 0)
             continue;
         if (copying_wanted(opt)) {
-            if (export_pair(dest, name, content, sizeof content, meta, sizeof meta) != 0)
+            if (export_pair(stage, dest, name, content, sizeof content, catalog, sizeof catalog) != 0)
                 continue;
             rc = carve_unknown_tree(content, opt, sigfile, on_progress, progress_ctx, rep, err, errlen);
         } else {
-            if (export_pair(dest, name, content, sizeof content, meta, sizeof meta) != 0)
+            if (export_pair(stage, dest, name, content, sizeof content, catalog, sizeof catalog) != 0)
                 continue;
             snprintf(out_root, sizeof out_root, "%s", content);
             rc = carve_unknown_volume(fstype, spec, "", out_root, opt, sigfile, on_progress, progress_ctx, rep, err,
@@ -1564,30 +2052,23 @@ static int carve_export_sources(const char **sources, int nsources, const char *
     if (!carving_wanted(opt))
         return 0;
     for (i = 0; i < nsources; i++) {
-        fm_image *img;
-        char md5[33];
         char content[FM_PATH_MAX];
-        char meta[FM_PATH_MAX];
-        char one[FM_ERR_MAX];
-        md5[0] = '\0';
-        img = fm_image_open(sources[i], NULL, one, sizeof one);
-        if (img) {
-            if (fm_image_ewf_md5(img, md5) != 0)
-                fm_source_md5(sources[i], md5, NULL, 0);
-            fm_image_close(img);
-        }
-        if (md5[0]) {
-            if (snprintf(content, sizeof content, "%s/%s_content_carved", dest, md5) >= (int)sizeof content ||
-                snprintf(meta, sizeof meta, "%s/%s_meta_carved", dest, md5) >= (int)sizeof meta) {
+        char catalog[FM_PATH_MAX];
+        char stem[FM_NAME_MAX];
+        fm_image_stem(sources[i], stem, sizeof stem);
+        if (nest_prefix[0]) {
+            if (snprintf(content, sizeof content, "%s/%s/carved", dest, stem) >= (int)sizeof content ||
+                snprintf(catalog, sizeof catalog, "%s/%s/carved", nest_prefix, stem) >= (int)sizeof catalog) {
                 snprintf(err, errlen, "destination path is too long");
                 return -1;
             }
-        } else if (snprintf(content, sizeof content, "%s/content-carved", dest) >= (int)sizeof content ||
-                   snprintf(meta, sizeof meta, "%s/meta-carved", dest) >= (int)sizeof meta) {
+        } else if (snprintf(content, sizeof content, "%s/%s/carved", dest, stem) >= (int)sizeof content ||
+                   snprintf(catalog, sizeof catalog, "%s/carved", stem) >= (int)sizeof catalog) {
             snprintf(err, errlen, "destination path is too long");
             return -1;
         }
-        if (carve_into(sources[i], content, meta, opt, sigfile, on_progress, progress_ctx, rep, err, errlen) != 0)
+        if (carve_into(sources[i], content, catalog, dest, opt, sigfile, on_progress, progress_ctx, rep, err, errlen) !=
+            0)
             return -1;
     }
     if (carve_published_volumes(stage, dest, opt, sigfile, on_progress, progress_ctx, rep, err, errlen) != 0)
@@ -1635,26 +2116,33 @@ static int ewf_leaf(const char *name, const char **leaf)
     return 1;
 }
 
-static int export_pair(const char *dest, const char *name, char *content, size_t clen, char *meta, size_t mlen)
+static int export_pair(const char *stage, const char *dest, const char *name, char *content, size_t clen,
+                       char *catalog, size_t catlen)
 {
-    const char *leaf = NULL;
+    char stem[FM_NAME_MAX];
+    const char *leaf = name;
+    char md5[33];
+
+    stem[0] = '\0';
     if (ewf_leaf(name, &leaf)) {
-        if (snprintf(content, clen, "%s/%.*s_content_%s", dest, 32, name, leaf) >= (int)clen)
-            return -1;
-        if (snprintf(meta, mlen, "%s/%.*s_meta_%s", dest, 32, name, leaf) >= (int)mlen)
-            return -1;
-        return 0;
+        memcpy(md5, name, 32);
+        md5[32] = '\0';
+        if (stem_of_md5(stage, md5, stem, sizeof stem) != 0)
+            snprintf(stem, sizeof stem, "%s", md5);
+    } else if (name && strncmp(name, "span_", 5) == 0 && name[5]) {
+        leaf = name + 5;
+        if (stem_of_md5(stage, NULL, stem, sizeof stem) != 0)
+            snprintf(stem, sizeof stem, "span");
+    } else if (stem_of_md5(stage, NULL, stem, sizeof stem) != 0) {
+        snprintf(stem, sizeof stem, "image");
     }
-    if (name && strncmp(name, "span_", 5) == 0 && name[5]) {
-        if (snprintf(content, clen, "%s/span_content_%s", dest, name + 5) >= (int)clen)
+    if (nest_prefix[0]) {
+        if (snprintf(catalog, catlen, "%s/%s/%s", nest_prefix, stem, leaf) >= (int)catlen)
             return -1;
-        if (snprintf(meta, mlen, "%s/span_meta_%s", dest, name + 5) >= (int)mlen)
-            return -1;
-        return 0;
-    }
-    if (snprintf(content, clen, "%s/content-%s", dest, name) >= (int)clen)
+    } else if (snprintf(catalog, catlen, "%s/%s", stem, leaf) >= (int)catlen) {
         return -1;
-    if (snprintf(meta, mlen, "%s/meta-%s", dest, name) >= (int)mlen)
+    }
+    if (snprintf(content, clen, "%s/%s/%s", dest, stem, leaf) >= (int)clen)
         return -1;
     return 0;
 }
@@ -1719,13 +2207,14 @@ static int copy_volumes(const char *stage, const char *dest, const fm_mount_opts
         ex.buf = buf;
         ex.buflen = 1024 * 1024;
         ex.max_hash = opt && opt->max_hash_set ? opt->max_hash : (1024ull * 1024ull * 1024ull);
-        ex.nest_depth = opt && opt->nest_depth_set ? opt->nest_depth : 16;
+        ex.nest_depth = opt && opt->nest_depth_set ? opt->nest_depth : 0;
         if (ex.nest_depth < 0)
             ex.nest_depth = 0;
-        if (export_pair(dest, name, ex.content, sizeof ex.content, ex.meta, sizeof ex.meta) != 0) {
+        if (export_pair(stage, dest, name, ex.content, sizeof ex.content, ex.catalog, sizeof ex.catalog) != 0) {
             rep->skipped++;
             continue;
         }
+        snprintf(ex.dest_root, sizeof ex.dest_root, "%s", dest);
         snprintf(msg, sizeof msg, "copying %s", name);
         note(opt, msg);
         err[0] = '\0';
@@ -1742,6 +2231,7 @@ static int copy_volumes(const char *stage, const char *dest, const fm_mount_opts
         rep->links += ex.links_n;
         rep->skipped += ex.skipped;
         free_links(&ex);
+        free_maps(&ex);
     }
     free(line);
     free(buf);
@@ -1780,17 +2270,9 @@ static int worker_count(void)
     if (g_opt && g_opt->jobs_set && g_opt->jobs > 0)
         return g_opt->jobs;
     n = sysconf(_SC_NPROCESSORS_ONLN);
-    /* Decompression is CPU-bound, so one worker per core is enough.
-       The thread walking the volume is separate: above two cores, leave
-       one core for that walk. Cap the pool so a large machine does not
-       start a qemu-nbd for every core at once. --jobs replaces this. */
     if (n < 1)
         n = 1;
-    if (n > 32)
-        n = 32;
-    if (n <= 2)
-        return (int)n;
-    return (int)(n - 1);
+    return (int)n;
 }
 
 static void say(const char *line)
@@ -1825,7 +2307,7 @@ static int claim_content_dir(const char *file, char *out, size_t outlen)
     int n;
 
     pthread_mutex_lock(&name_mu);
-    if (snprintf(out, outlen, "%s.content", file) >= (int)outlen) {
+    if (snprintf(out, outlen, "%s._content_", file) >= (int)outlen) {
         pthread_mutex_unlock(&name_mu);
         return -1;
     }
@@ -1839,7 +2321,7 @@ static int claim_content_dir(const char *file, char *out, size_t outlen)
         return -1;
     }
     for (n = 1; n < 100000; n++) {
-        if (snprintf(out, outlen, "%s.content%d", file, n) >= (int)outlen) {
+        if (snprintf(out, outlen, "%s._content_%d", file, n) >= (int)outlen) {
             pthread_mutex_unlock(&name_mu);
             return -1;
         }
@@ -1896,7 +2378,10 @@ static void run_job(struct nest_job *job)
         err[0] = '\0';
         pthread_once(&print_once, init_print_mu);
         pthread_mutex_lock(&disk_mu);
+        if (catalog_of_dest(job->path, nest_prefix, sizeof nest_prefix) != 0)
+            nest_prefix[0] = '\0';
         if (fm_export(job->path, dir, &child, g_sig, NULL, NULL, &ignored, err, sizeof err) != 0) {
+            nest_prefix[0] = '\0';
             pthread_mutex_unlock(&disk_mu);
             if (fm_dir_empty(dir) == 1)
                 fm_rm_tree(dir);
@@ -1904,6 +2389,7 @@ static void run_job(struct nest_job *job)
             say(msg);
             return;
         }
+        nest_prefix[0] = '\0';
         pthread_mutex_unlock(&disk_mu);
         __atomic_add_fetch(&opened_n, 1, __ATOMIC_RELAXED);
         return;
@@ -2029,23 +2515,25 @@ static void consider_file(const char *path, int depth)
 
 static int opened_content_dir(const char *parent, const char *name)
 {
-    const char *mark = strstr(name, ".content");
+    const char *mark = NULL;
+    const char *scan;
     char file[FM_PATH_MAX];
     struct stat st;
     size_t stem;
 
-    while (mark) {
-        const char *rest = mark + 8;
+    if (!name)
+        return 0;
+    for (scan = name; (scan = strstr(scan, "._content_")) != NULL; scan++) {
+        const char *rest = scan + 10;
         int suffix = 1;
         if (*rest != '\0') {
             while (*rest >= '0' && *rest <= '9')
                 rest++;
-            if (rest == mark + 8 || *rest != '\0')
+            if (*rest != '\0')
                 suffix = 0;
         }
-        if (suffix && mark != name)
-            break;
-        mark = strstr(mark + 1, ".content");
+        if (suffix && scan != name)
+            mark = scan;
     }
     if (!mark)
         return 0;
@@ -2164,6 +2652,9 @@ static void end_export(int top, const char *dest, int grant, fm_export_report *r
         stop_pool();
         if (grant && dest && dest[0])
             grant_tree(dest);
+        fm_catalog_close();
+        free_ids();
+        export_root[0] = '\0';
         if (rep)
             rep->containers = opened_n;
         g_opt = NULL;
@@ -2219,6 +2710,15 @@ int fm_export(const char *source, const char *dest, const fm_mount_opts *opt, co
         goto out;
     } else {
         own_path(dest, 1, 0);
+    }
+    if (top) {
+        snprintf(export_root, sizeof export_root, "%s", dest);
+        probe_target(dest);
+        if (fm_catalog_open(opt->csv_path, opt->sqlite_path, err, errlen) != 0) {
+            if (created)
+                rmdir(dest);
+            goto out;
+        }
     }
     if (!mkdtemp(stage)) {
         snprintf(err, errlen, "cannot create a work directory: %s", strerror(errno));
@@ -2381,6 +2881,15 @@ int fm_export_images(const char **sources, int nsources, const char *dest, const
         goto out;
     } else {
         own_path(dest, 1, 0);
+    }
+    if (top) {
+        snprintf(export_root, sizeof export_root, "%s", dest);
+        probe_target(dest);
+        if (fm_catalog_open(opt->csv_path, opt->sqlite_path, err, errlen) != 0) {
+            if (created)
+                rmdir(dest);
+            goto out;
+        }
     }
     if (!mkdtemp(stage)) {
         snprintf(err, errlen, "cannot create a work directory: %s", strerror(errno));

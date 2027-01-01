@@ -12,6 +12,7 @@
 #define HFS_ROOT 2u
 #define HFS_MAX_NAME 768
 #define HFS_NODE_MAX 32768
+#define HFS_MAX_EXT 128
 
 typedef struct hfs_ext {
     uint32_t start;
@@ -29,7 +30,7 @@ typedef struct hfs_node {
     time_t mtime;
     int dir;
     int n_ext;
-    hfs_ext ext[8];
+    hfs_ext ext[HFS_MAX_EXT];
     char name[HFS_MAX_NAME];
 } hfs_node;
 
@@ -51,9 +52,9 @@ typedef struct hfs_fs {
     int cat_bigkeys;
     int ext_bigkeys;
     int n_cat_ext;
-    hfs_ext cat_ext[8];
+    hfs_ext cat_ext[HFS_MAX_EXT];
     int n_ext_ext;
-    hfs_ext ext_ext[8];
+    hfs_ext ext_ext[HFS_MAX_EXT];
     uint32_t alblksz;
     uint16_t alblst;
     hfs_file *open[32];
@@ -159,7 +160,9 @@ static int rec_off(const uint8_t *node, uint32_t nsize, unsigned rec, uint16_t *
 {
     uint16_t nrec = fm_be16(node + 10);
     uint32_t table;
-    if (rec > nrec || nsize < 16)
+    if (rec >= nrec || nsize < 16)
+        return -1;
+    if ((uint32_t)(nrec + 1) * 2u > nsize)
         return -1;
     table = nsize - (uint32_t)(nrec + 1) * 2u;
     if (table < 14)
@@ -226,7 +229,7 @@ static int load_overflow(hfs_fs *fs, uint32_t cnid, int rsrc, uint32_t start_blo
         if (node[8] != 0xff)
             break;
         nrec = fm_be16(node + 10);
-        for (i = 0; i < nrec && nd->n_ext < 8; i++) {
+        for (i = 0; i < nrec && nd->n_ext < HFS_MAX_EXT; i++) {
             uint16_t a, b;
             const uint8_t *rec;
             unsigned klen;
@@ -259,8 +262,8 @@ static int load_overflow(hfs_fs *fs, uint32_t cnid, int rsrc, uint32_t start_blo
                     parse_plus_exts(rec + klen, nd->ext + nd->n_ext, &added);
                 else
                     parse_hfs_exts(rec + ((klen + 1) & ~1u), nd->ext + nd->n_ext, &added);
-                if (nd->n_ext + added > 8)
-                    added = 8 - nd->n_ext;
+                if (nd->n_ext + added > HFS_MAX_EXT)
+                    added = HFS_MAX_EXT - nd->n_ext;
                 nd->n_ext += added;
             }
         }
@@ -597,7 +600,7 @@ static int load_btree(hfs_fs *fs, int catalog, const hfs_ext *ext, int n_ext)
 static int open_plus(hfs_fs *fs, uint64_t off)
 {
     uint8_t vh[512];
-    hfs_ext ext[8];
+    hfs_ext ext[HFS_MAX_EXT];
     int n = 0;
     if (pread_full(fs->fd, vh, sizeof vh, (off_t)(off + 1024)) != 0)
         return -1;
@@ -615,13 +618,33 @@ static int open_plus(hfs_fs *fs, uint64_t off)
     parse_plus_exts(vh + 272 + 16, ext, &n);
     if (load_btree(fs, 1, ext, n) != 0)
         return -1;
+    if (fs->n_ext_ext == 8) {
+        hfs_node nd;
+        memset(&nd, 0, sizeof nd);
+        nd.cnid = 3;
+        nd.n_ext = fs->n_ext_ext;
+        memcpy(nd.ext, fs->ext_ext, (size_t)nd.n_ext * sizeof nd.ext[0]);
+        load_overflow(fs, 3, 0, nd.ext[7].start + nd.ext[7].count, &nd);
+        memcpy(fs->ext_ext, nd.ext, (size_t)nd.n_ext * sizeof nd.ext[0]);
+        fs->n_ext_ext = nd.n_ext;
+    }
+    if (fs->n_cat_ext == 8) {
+        hfs_node nd;
+        memset(&nd, 0, sizeof nd);
+        nd.cnid = 4;
+        nd.n_ext = fs->n_cat_ext;
+        memcpy(nd.ext, fs->cat_ext, (size_t)nd.n_ext * sizeof nd.ext[0]);
+        load_overflow(fs, 4, 0, nd.ext[7].start + nd.ext[7].count, &nd);
+        memcpy(fs->cat_ext, nd.ext, (size_t)nd.n_ext * sizeof nd.ext[0]);
+        fs->n_cat_ext = nd.n_ext;
+    }
     return 0;
 }
 
 static int open_hfs(hfs_fs *fs, uint64_t off)
 {
     uint8_t mdb[512];
-    hfs_ext ext[8];
+    hfs_ext ext[HFS_MAX_EXT];
     int n = 0;
     uint16_t sig;
     if (pread_full(fs->fd, mdb, sizeof mdb, (off_t)(off + 1024)) != 0)

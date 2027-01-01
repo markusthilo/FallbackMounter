@@ -142,6 +142,9 @@ typedef struct fm_job {
     int nraid;
     struct fm_lvm_mem lvm[FM_MAX_LVM];
     int nlvm;
+    int layer_depth;                 /* assemble_layers() calls that are under way */
+    char lv_names[FM_MAX_BDE][120];  /* logical volumes published so far */
+    int nlv_names;
     char force_type[32];
     int want_ldm;
     int ldm_partno;
@@ -1091,7 +1094,25 @@ static int bind_public(fm_state *st, const char *src, const char *dst, int is_di
     return push_pub(st, dst);
 }
 
-static int expose_public(fm_state *st, const fm_mount_opts *opt, char *err, size_t errlen)
+/* A volume that was published but does not appear in the mount is reported as skipped. It
+   must not take the volumes that did mount down with it. */
+static void mark_unreadable(fm_mount_report *rep, const fm_mount_opts *opt, const char *name, const char *why)
+{
+    char line[FM_PATH_MAX];
+    int i;
+
+    for (i = 0; rep && i < rep->nitems; i++) {
+        if (strcmp(rep->items[i].name, name) != 0 || !rep->items[i].mounted)
+            continue;
+        rep->items[i].mounted = 0;
+        snprintf(rep->items[i].detail, sizeof rep->items[i].detail, "%s", why);
+    }
+    snprintf(line, sizeof line, "skipped %s: %s", name, why);
+    if (opt && opt->on_info)
+        opt->on_info(line, opt->info_ctx);
+}
+
+static int expose_public(fm_state *st, const fm_mount_opts *opt, fm_mount_report *rep, char *err, size_t errlen)
 {
     char list[FM_PATH_MAX];
     char line[FM_PATH_MAX + 160];
@@ -1120,8 +1141,13 @@ static int expose_public(fm_state *st, const fm_mount_opts *opt, char *err, size
                 return -1;
             }
             if (wait_pred(st->fuse_pid, dir_ready, src, err, errlen, name) != 0) {
-                fclose(f);
-                return -1;
+                if (st->fuse_pid > 0 && kill(st->fuse_pid, 0) != 0) {
+                    fclose(f);
+                    return -1; /* the mount itself is gone */
+                }
+                mark_unreadable(rep, opt, name, "the file system cannot be read");
+                err[0] = '\0';
+                continue;
             }
             if (bind_public(st, src, dst, 1, err, errlen) != 0) {
                 fclose(f);
@@ -1298,8 +1324,12 @@ static int attach_part(fm_job *job, int partno, uint64_t offset, uint64_t size, 
     else
         snprintf(name, sizeof name, "fm%sp%d", job->st->id, partno);
     if (fm_dm_linear(name, nbd, offset, size, dev, devlen, err, sizeof err) != 0) {
-        snprintf(job->err, job->errlen, "%s", err);
-        return -1;
+        /* udev may have assembled the member again after the device appeared */
+        fm_nbd_release_kernel(nbd);
+        if (fm_dm_linear(name, nbd, offset, size, dev, devlen, err, sizeof err) != 0) {
+            snprintf(job->err, job->errlen, "%s", err);
+            return -1;
+        }
     }
     if (push_dm(job->st, name) != 0) {
         fm_dm_remove(name);
@@ -1483,7 +1513,7 @@ static int vg_on_host(fm_job *job, const char *name)
 static int handle_volume(fm_job *job, const char *dev, int partno, const char *name, int depth,
                          const char *hint);
 static void assemble_raids(fm_job *job);
-static void activate_lvms(fm_job *job);
+static int activate_lvms(fm_job *job, int final);
 static void assemble_ldm(fm_job *job);
 static int type_is_layer(const char *type);
 static void assemble_layers(fm_job *job);
@@ -1507,63 +1537,158 @@ static int queue_lvm(fm_job *job, const char *dev, int partno, int depth)
     return 0;
 }
 
-static int handle_lvm(fm_job *job, const char *dev, int partno, int depth)
+/* The name under which a logical volume is published: p<N>-<volume>, and with the name of
+   the group in it when another group of this session has a volume of the same name there. */
+static void lv_dir_name(fm_job *job, int partno, const char *vg, const char *lvname, char *out, size_t outlen)
 {
-    char err[FM_ERR_MAX];
-    const char *devs[FM_MAX_LVM];
-    int ndevs = 0;
+    char key[120];
+    char vgname[64];
     int i;
-    fm_lvm *lv;
 
-    (void)dev;
-    for (i = 0; i < job->nlvm && ndevs < FM_MAX_LVM; i++)
-        devs[ndevs++] = job->lvm[i].dev;
-    if (ndevs == 0)
-        devs[ndevs++] = dev;
-    lv = fm_lvm_open(devs, ndevs, err, sizeof err);
-    if (!lv) {
-        add_item(job->rep, partno, "", "LVM2_member", 0, err[0] ? err : "cannot read LVM physical volume");
+    snprintf(out, outlen, "p%d-%s", partno, lvname);
+    snprintf(key, sizeof key, "%s/%s", job->image_md5, out);
+    for (i = 0; i < job->nlv_names; i++) {
+        if (strcmp(job->lv_names[i], key) == 0)
+            break;
+    }
+    if (i < job->nlv_names) {
+        fm_sanitize_name(vg, vgname, sizeof vgname);
+        snprintf(out, outlen, "p%d-%s-%s", partno, vgname, lvname);
+        snprintf(key, sizeof key, "%s/%s", job->image_md5, out);
+    }
+    if (job->nlv_names < FM_MAX_BDE)
+        snprintf(job->lv_names[job->nlv_names++], sizeof job->lv_names[0], "%s", key);
+}
+
+/* Serve the logical volumes of the volume groups on the queued physical volumes.
+
+   A group of which a physical volume has not turned up is left in the queue unless final is
+   set: what is missing may be an array or an encrypted volume that a later round opens. With
+   final set such a group is opened as it is; its volumes that need the missing physical
+   volume are reported, the others are served.
+
+   Returns the number of groups that were taken out of the queue. */
+static int activate_lvms(fm_job *job, int final)
+{
+    struct fm_lvm_mem mem[FM_MAX_LVM];
+    const char *devs[FM_MAX_LVM];
+    int take[FM_MAX_LVM];
+    char err[FM_ERR_MAX];
+    char line[FM_ERR_MAX + 160];
+    fm_lvm *lv;
+    int n = job->nlvm;
+    int groups;
+    int taken = 0;
+    int i;
+    int g;
+
+    if (n <= 0)
         return 0;
+    if (n > FM_MAX_LVM)
+        n = FM_MAX_LVM;
+    memcpy(mem, job->lvm, (size_t)n * sizeof mem[0]);
+    for (i = 0; i < n; i++)
+        devs[i] = mem[i].dev;
+    job->nlvm = 0;
+    err[0] = '\0';
+    lv = fm_lvm_open(devs, n, err, sizeof err);
+    if (!lv) {
+        for (i = 0; i < n; i++)
+            add_item(job->rep, mem[i].partno, "", "LVM2_member", 0,
+                     err[0] ? err : "cannot read LVM physical volume");
+        return 0;
+    }
+    groups = fm_lvm_groups(lv);
+    for (g = 0; g < groups && g < FM_MAX_LVM; g++) {
+        int here = 0;
+        for (i = 0; i < n; i++)
+            here += fm_lvm_device_group(lv, i) == g;
+        /* a group none of whose physical volumes is here was only read about in old metadata */
+        take[g] = here > 0 && (final || fm_lvm_group_missing(lv, g) == 0);
+        if (!take[g])
+            continue;
+        taken++;
+        if (fm_lvm_group_missing(lv, g) > 0) {
+            snprintf(line, sizeof line, "volume group %s: %d of %d physical volumes are missing",
+                     fm_lvm_group_name(lv, g), fm_lvm_group_missing(lv, g), fm_lvm_group_pvs(lv, g));
+            job_info(job, line);
+        }
+    }
+    for (i = 0; i < n; i++) {
+        g = fm_lvm_device_group(lv, i);
+        if (g < 0 || g >= FM_MAX_LVM) {
+            add_item(job->rep, mem[i].partno, "", "LVM2_member", 0,
+                     "physical volume without readable volume group metadata");
+            continue;
+        }
+        if (!take[g])
+            job->lvm[job->nlvm++] = mem[i]; /* waits for the rest of its group */
     }
     for (i = 0; i < fm_lvm_count(lv); i++) {
         char ndev[64];
         char log[FM_PATH_MAX];
         char lvname[64];
-        char dir[80];
+        char dir[112];
+        char detail[192];
+        const char *problem = fm_lvm_problem(lv, i);
+        const char *md5 = NULL;
         pid_t pid = 0;
+        int partno = 0;
+        int depth = 0;
+        int first = -1;
+        int k;
+
+        g = fm_lvm_group(lv, i);
+        if (g < 0 || g >= FM_MAX_LVM || !take[g])
+            continue;
+        /* named after the first physical volume of the group; "span" when the group lies on
+           more than one image */
+        for (k = 0; k < n; k++) {
+            if (fm_lvm_device_group(lv, k) != g)
+                continue;
+            if (first < 0) {
+                first = k;
+                partno = mem[k].partno;
+                depth = mem[k].depth;
+                md5 = mem[k].md5;
+            } else if (strcmp(mem[k].md5, md5) != 0) {
+                md5 = "span";
+            }
+            if (mem[k].depth > depth)
+                depth = mem[k].depth;
+        }
+        if (first < 0)
+            continue;
+        snprintf(job->image_md5, sizeof job->image_md5, "%s", md5);
         fm_sanitize_name(fm_lvm_name(lv, i), lvname, sizeof lvname);
-        snprintf(log, sizeof log, "%s/lvm-%s.log", job->st->dir, lvname);
-        if (fm_nbd_serve_lvm(devs, ndevs, i, log, ndev, sizeof ndev, &pid, err, sizeof err) != 0) {
-            add_item(job->rep, partno, lvname, "LVM", 0, err[0] ? err : "cannot serve logical volume");
+        lv_dir_name(job, partno, fm_lvm_group_name(lv, g), lvname, dir, sizeof dir);
+        if (problem[0]) {
+            add_item(job->rep, partno, dir, "LVM", 0, problem);
+            snprintf(line, sizeof line, "skipped %s: %s", dir, problem);
+            job_info(job, line);
             continue;
         }
-        if (job->st->nbde < FM_MAX_BDE) {
-            snprintf(job->st->bde_devs[job->st->nbde], sizeof job->st->bde_devs[0], "%s", ndev);
-            job->st->bde_pids[job->st->nbde] = pid;
-            job->st->nbde++;
+        if (job->st->nbde >= FM_MAX_BDE) {
+            add_item(job->rep, partno, dir, "LVM", 0, "too many volumes in one session");
+            continue;
         }
-        snprintf(dir, sizeof dir, "p%d-%s", partno, lvname);
+        snprintf(log, sizeof log, "%s/lvm-%d-%s.log", job->st->dir, job->st->nbde, lvname);
+        if (fm_nbd_serve_lvm(devs, n, i, log, ndev, sizeof ndev, &pid, err, sizeof err) != 0) {
+            add_item(job->rep, partno, dir, "LVM", 0, err[0] ? err : "cannot serve logical volume");
+            continue;
+        }
+        snprintf(job->st->bde_devs[job->st->nbde], sizeof job->st->bde_devs[0], "%s", ndev);
+        job->st->bde_pids[job->st->nbde] = pid;
+        job->st->nbde++;
+        state_save(job->st);
+        if (fm_lvm_note(lv, i)[0]) {
+            snprintf(detail, sizeof detail, "%s: %s", dir, fm_lvm_note(lv, i));
+            job_info(job, detail);
+        }
         handle_volume(job, ndev, partno, dir, depth + 1, "");
     }
     fm_lvm_close(lv);
-    return 0;
-}
-
-static void activate_lvms(fm_job *job)
-{
-    struct fm_lvm_mem mem[FM_MAX_LVM];
-    int n;
-    int i;
-
-    n = job->nlvm;
-    if (n <= 0)
-        return;
-    if (n > FM_MAX_LVM)
-        n = FM_MAX_LVM;
-    memcpy(mem, job->lvm, (size_t)n * sizeof mem[0]);
-    handle_lvm(job, mem[0].dev, mem[0].partno, mem[0].depth);
-    job->nlvm = 0;
-    (void)i;
+    return taken;
 }
 
 static int luks_try(fm_job *job, const char *dev, const char *key_path, const char *pass, char *nbd_out,
@@ -1643,8 +1768,12 @@ static int handle_luks(fm_job *job, const char *dev, int partno, const char *nam
             snprintf(prompt, sizeof prompt, "LUKS passphrase for %s did not open it, try another (empty skips)", name);
         secret[0] = '\0';
         if (obtain_secret(job, prompt, secret, sizeof secret) != 0) {
+            int supplied = (job->opt->passphrase && job->opt->passphrase[0]) ||
+                           (job->opt->key_file && job->opt->key_file[0]) || job->opt->npassphrases > 0 ||
+                           job->opt->nkey_files > 0;
             explicit_bzero(secret, sizeof secret);
-            add_item(job->rep, partno, name, "crypto_LUKS", 0, "passphrase not provided");
+            add_item(job->rep, partno, name, "crypto_LUKS", 0,
+                     supplied ? "passphrase did not open this volume" : "passphrase not provided");
             return 0;
         }
         if (luks_try(job, dev, NULL, secret, mapper, sizeof mapper) == 0) {
@@ -1743,8 +1872,12 @@ static int handle_bitlocker(fm_job *job, const char *dev, int partno, const char
                      name);
         secret[0] = '\0';
         if (obtain_secret(job, prompt, secret, sizeof secret) != 0) {
+            int supplied = (job->opt->passphrase && job->opt->passphrase[0]) ||
+                           (job->opt->key_file && job->opt->key_file[0]) || job->opt->npassphrases > 0 ||
+                           job->opt->nkey_files > 0;
             explicit_bzero(secret, sizeof secret);
-            add_item(job->rep, partno, name, "BitLocker", 0, "password not provided");
+            add_item(job->rep, partno, name, "BitLocker", 0,
+                     supplied ? "password did not open this volume" : "password not provided");
             return 0;
         }
         if (bitlocker_try(job, dev, name, secret, NULL, target, sizeof target) == 0) {
@@ -1881,22 +2014,37 @@ static int type_is_layer(const char *type)
                     strcmp(type, "LVM2_member") == 0 || strcmp(type, "LDM") == 0 || raid_type(type));
 }
 
+/* Open what lies on top of what, round after round, until nothing new turns up: arrays,
+   volume groups, dynamic disks. An array may hold a physical volume and a logical volume may
+   be the member of an array, so neither can simply go first.
+
+   A volume group is only opened with physical volumes missing when no round can produce
+   them any more, and only by the outermost call: a call from inside a round (for the
+   partitions found on an array) does not know what the rounds around it still have queued. */
 static void assemble_layers(fm_job *job)
 {
     int i;
-    for (i = 0; i < 8; i++) {
-        int want = job->want_ldm;
-        int queued = job->nraid;
-        int lvm = job->nlvm;
-        if (!want && queued <= 0 && lvm <= 0)
-            break;
-        if (job->nlvm > 0)
-            activate_lvms(job);
-        if (job->nraid > 0)
+
+    job->layer_depth++;
+    for (i = 0; i < 16; i++) {
+        int progress = 0;
+        if (job->nraid > 0) {
             assemble_raids(job);
-        if (want)
+            progress = 1;
+        }
+        if (job->nlvm > 0 && activate_lvms(job, 0) > 0)
+            progress = 1;
+        if (job->want_ldm) {
             assemble_ldm(job);
+            progress = 1;
+        }
+        if (progress)
+            continue;
+        if (job->layer_depth == 1 && job->nlvm > 0 && activate_lvms(job, 1) > 0)
+            continue;
+        break;
     }
+    job->layer_depth--;
 }
 
 static int queue_raid(fm_job *job, const char *dev, int partno, const char *name)
@@ -2391,7 +2539,7 @@ static int md_examine(const char *dev, char *uuid, size_t uuidlen, char *level, 
     if (fm_raid_read_member(dev, &geo, err, sizeof err) != 0)
         return -1;
     snprintf(uuid, uuidlen, "%s", geo.uuid);
-    snprintf(level, levellen, "raid%d", geo.level);
+    fm_raid_level_name(geo.level, level, levellen);
     *devices = geo.raid_disks;
     return uuid[0] ? 0 : -1;
 }
@@ -2711,7 +2859,7 @@ static int reconstruct_raid(fm_job *job, struct fm_raid_mem *mem, int *group, in
                             char *dev_out, size_t devlen, pid_t *pid_out, char *err, size_t errlen)
 {
     fm_raid_geo geo;
-    fm_raid_geo one;
+    int have_sb = 0;
     const char *ordered[FM_RAID_MAX];
     char spec[FM_PATH_MAX];
     char log[FM_PATH_MAX];
@@ -2726,18 +2874,41 @@ static int reconstruct_raid(fm_job *job, struct fm_raid_mem *mem, int *group, in
         ordered[i] = "missing";
         roles[i] = -1;
     }
-    for (i = 0; i < ng; i++) {
-        if (fm_raid_read_member(mem[group[i]].dev, &one, err, errlen) == 0) {
-            if (!geo.raid_disks)
-                geo = one;
-            if (one.role >= 0 && one.role < FM_RAID_MAX)
-                roles[one.role] = group[i];
+    /* The member that was written last describes the array. A member whose update counter is
+       behind was dropped from the array earlier and holds stale data: it is left out, and the
+       array is read through its redundancy instead. */
+    {
+        const char *devs[FM_MAX_MD_MEM];
+        int role[FM_MAX_MD_MEM];
+        char local[FM_ERR_MAX];
+
+        local[0] = '\0';
+        for (i = 0; i < ng; i++)
+            devs[i] = mem[group[i]].dev;
+        if (fm_raid_arrange(devs, ng, &geo, role, local, sizeof local) < 0) {
+            if (!job->opt->raid_level_set) {
+                snprintf(err, errlen, "%s", local[0] ? local : "cannot read the md superblock");
+                return -1;
+            }
+            memset(&geo, 0, sizeof geo);
+            geo.role = -1;
+        } else {
+            have_sb = 1;
+            for (i = 0; i < ng; i++) {
+                if (role[i] == -2)
+                    add_item(job->rep, mem[group[i]].partno, mem[group[i]].name, "linux_raid_member", 0,
+                             "out of date, left out of the array");
+                else if (role[i] >= 0)
+                    roles[role[i]] = group[i];
+            }
         }
     }
     if (job->opt->raid_level_set)
         geo.level = job->opt->raid_level;
     else if (!geo.raid_disks && level_hint) {
-        if (strcmp(level_hint, "raid0") == 0)
+        if (strcmp(level_hint, "linear") == 0)
+            geo.level = -1;
+        else if (strcmp(level_hint, "raid0") == 0)
             geo.level = 0;
         else if (strcmp(level_hint, "raid1") == 0)
             geo.level = 1;
@@ -2804,14 +2975,18 @@ static int reconstruct_raid(fm_job *job, struct fm_raid_mem *mem, int *group, in
                 placed++;
             }
         }
-        if (!placed) {
+        if (!placed && !have_sb) {
+            /* no superblock: the order given on the command line is the order of the array */
             for (i = 0; i < ng && i < disks; i++)
                 ordered[i] = mem[group[i]].dev;
+        } else if (!placed) {
+            snprintf(err, errlen, "no member of the array is in a usable state");
+            return -1;
         }
         if (job->opt->raid_missing_set && job->opt->raid_missing >= 0 && job->opt->raid_missing < disks)
             ordered[job->opt->raid_missing] = "missing";
     }
-    if (geo.chunk == 0)
+    if (geo.chunk == 0 && geo.level != 1 && geo.level != -1)
         geo.chunk = 65536;
     if (job->st->nraidnbd >= FM_MAX_RAID) {
         snprintf(err, errlen, "too many reconstructed RAID arrays");
@@ -2865,7 +3040,7 @@ static void assemble_raids(fm_job *job)
             if (fm_raid_read_member(mem[i].dev, &geo, local, sizeof local) == 0) {
                 info[i].ok = 1;
                 snprintf(info[i].uuid, sizeof info[i].uuid, "%s", geo.uuid);
-                snprintf(info[i].level, sizeof info[i].level, "raid%d", geo.level);
+                fm_raid_level_name(geo.level, info[i].level, sizeof info[i].level);
                 info[i].devices = geo.raid_disks;
             }
         }
@@ -3180,6 +3355,7 @@ static int teardown(fm_state *st, int lazy, int strict, char *err, size_t errlen
     }
     if (st->nbd_dev[0]) {
         int wait_i;
+        fm_nbd_release_kernel(st->nbd_dev);
         fm_nbd_disconnect(st->nbd_dev);
         for (wait_i = 0; wait_i < 50 && st->nbd_pid > 1 && kill(st->nbd_pid, 0) == 0; wait_i++)
             usleep(100000);
@@ -3189,8 +3365,10 @@ static int teardown(fm_state *st, int lazy, int strict, char *err, size_t errlen
     }
     for (i = st->nmore_nbd - 1; i >= 0; i--) {
         int wait_i;
-        if (st->more_nbd[i][0])
+        if (st->more_nbd[i][0]) {
+            fm_nbd_release_kernel(st->more_nbd[i]);
             fm_nbd_disconnect(st->more_nbd[i]);
+        }
         for (wait_i = 0; wait_i < 50 && st->more_nbd_pid[i] > 1 && kill(st->more_nbd_pid[i], 0) == 0; wait_i++)
             usleep(100000);
         kill_pid(st->more_nbd_pid[i]);
@@ -3961,7 +4139,7 @@ int fm_mount(const char *source, const char *mountpoint, const fm_mount_opts *op
         if (opt->on_info)
             opt->on_info(err, opt->info_ctx);
     }
-    if (expose_public(&st, opt, err, errlen) != 0) {
+    if (expose_public(&st, opt, rep, err, errlen) != 0) {
         teardown(&st, 1, 0, NULL, 0);
         wipe_secrets(&job);
         return -1;
@@ -4349,7 +4527,7 @@ int fm_mount_images(const char **sources, int nsources, const char *mountpoint, 
             err[0] = '\0';
         }
     }
-    if (expose_public(&st, opt, err, errlen) != 0) {
+    if (expose_public(&st, opt, rep, err, errlen) != 0) {
         teardown(&st, 1, 0, NULL, 0);
         wipe_secrets(&job);
         free(slot);
@@ -4406,15 +4584,21 @@ int fm_doctor(void)
     static const char *cmds[] = {NULL};
     static const char *readers[] = {"ext2", "ext3", "ext4", "ntfs", "apfs", "vfat", "exfat",
                                     "iso9660", "xfs", "f2fs", "jfs", "squashfs", "minix",
-                                    "btrfs", "zfs", "hfsplus", "udf", "ufs", "reiserfs", "nilfs2",
+                                    "btrfs", "zfs", "hfs", "hfsplus", "hfsx", "udf", "ufs", "reiserfs", "nilfs2",
                                     "bitlocker", NULL};
     int i;
+
+    char pronom[FM_PATH_MAX];
 
     printf("fallbackmounter %s\n", FM_VERSION);
     printf("privileges: %s\n", fm_is_root() ? "root" : "user (mount, export, and unmount need root)");
     printf("/dev/fuse: %s\n", access("/dev/fuse", R_OK | W_OK) == 0 ? "usable" : "not usable");
     printf("/sys/block/nbd0: %s\n", access("/sys/block/nbd0/size", F_OK) == 0 ? "present" : "missing");
     printf("device-mapper: %s\n", access("/dev/mapper/control", F_OK) == 0 ? "usable" : "created when mounting");
+    if (fm_find_pronom(pronom, sizeof pronom) == 0)
+        printf("pronom signatures: %s\n", pronom);
+    else
+        printf("pronom signatures: missing\n");
     (void)cmds;
     printf("in-tree filesystem readers:\n");
     for (i = 0; readers[i]; i++)

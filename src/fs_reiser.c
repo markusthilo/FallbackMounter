@@ -180,12 +180,21 @@ static int find_stat(rs_fs *fs, uint32_t objectid, rs_file *out)
         }
         out->dir_id = it->dir_id;
         out->objectid = objectid;
+        if (it->len < 12 || it->loc + it->len > fs->bsize) {
+            if (blk != buf)
+                free(blk);
+            continue;
+        }
         if (it->version == 0 || it->len == 32) {
             out->mode = fm_le16(blk + it->loc);
             out->size = fm_le32(blk + it->loc + 8);
-        } else {
+        } else if (it->len >= 16) {
             out->mode = fm_le16(blk + it->loc);
             out->size = fm_le64(blk + it->loc + 8);
+        } else {
+            if (blk != buf)
+                free(blk);
+            continue;
         }
         if (blk != buf)
             free(blk);
@@ -218,6 +227,10 @@ static int lookup_name(rs_fs *fs, uint32_t dir_id, const char *name, uint32_t *o
             /* entry count lives in item head; recover from scanned item by reading header */
             uint16_t n = fm_le16(blk + 2);
             uint16_t h;
+            if (n > 512 || 24u + (uint32_t)n * 24u > fs->bsize) {
+                free(blk);
+                continue;
+            }
             for (h = 0; h < n; h++) {
                 const uint8_t *ih = blk + 24 + h * 24;
                 if (fm_le32(ih + 4) == it->objectid && key_type(fs->v36, ih) == 3 &&
@@ -229,6 +242,10 @@ static int lookup_name(rs_fs *fs, uint32_t dir_id, const char *name, uint32_t *o
         }
         if (nent > 256)
             nent = 256;
+        if (it->loc + (uint32_t)nent * 16u > fs->bsize || it->loc + it->len > fs->bsize) {
+            free(blk);
+            continue;
+        }
         for (e = 0; e < nent; e++) {
             const uint8_t *deh = blk + it->loc + e * 16;
             uint16_t loc = fm_le16(deh + 12);
@@ -244,6 +261,8 @@ static int lookup_name(rs_fs *fs, uint32_t dir_id, const char *name, uint32_t *o
                 nlen = end - loc;
             }
             if (!nlen || nlen >= sizeof ent)
+                continue;
+            if ((uint32_t)it->loc + loc + nlen > fs->bsize)
                 continue;
             memcpy(ent, blk + it->loc + loc, nlen);
             ent[nlen] = '\0';
@@ -279,6 +298,10 @@ static int list_dir(rs_fs *fs, uint32_t dir_id, int (*cb)(void *, const char *),
             continue;
         }
         n = fm_le16(blk + 2);
+        if (n > 512 || 24u + (uint32_t)n * 24u > fs->bsize) {
+            free(blk);
+            continue;
+        }
         for (h = 0; h < n; h++) {
             const uint8_t *ih = blk + 24 + h * 24;
             if (fm_le16(ih + 20) == it->loc) {
@@ -288,6 +311,10 @@ static int list_dir(rs_fs *fs, uint32_t dir_id, int (*cb)(void *, const char *),
         }
         if (nent > 256)
             nent = 256;
+        if (it->loc + (uint32_t)nent * 16u > fs->bsize || it->loc + it->len > fs->bsize) {
+            free(blk);
+            continue;
+        }
         for (e = 0; e < nent; e++) {
             const uint8_t *deh = blk + it->loc + e * 16;
             uint16_t loc = fm_le16(deh + 12);
@@ -301,6 +328,8 @@ static int list_dir(rs_fs *fs, uint32_t dir_id, int (*cb)(void *, const char *),
                 continue;
             nlen = end - loc;
             if (!nlen || nlen >= sizeof ent)
+                continue;
+            if ((uint32_t)it->loc + loc + nlen > fs->bsize)
                 continue;
             memcpy(ent, blk + it->loc + loc, nlen);
             ent[nlen] = '\0';
@@ -370,8 +399,9 @@ static int read_file(rs_fs *fs, const rs_file *f, uint64_t off, void *buf, size_
         if (!blk)
             return -1;
         if (read_block(fs, it->block, blk) != 0) {
+            /* the item that maps this file cannot be read: an error, not a hole */
             free(blk);
-            continue;
+            return -1;
         }
         if (it->type == 2) {
             uint64_t start = it->offset ? it->offset - 1 : 0;
@@ -397,8 +427,13 @@ static int read_file(rs_fs *fs, const rs_file *f, uint64_t off, void *buf, size_
                         free(blk);
                         return -1;
                     }
-                    if (read_block(fs, phys, db) == 0)
-                        memcpy(out + (a - off), db + (a - b0), (size_t)(b - a));
+                    if (read_block(fs, phys, db) != 0) {
+                        /* a data block that cannot be read is an error, not zeros */
+                        free(db);
+                        free(blk);
+                        return -1;
+                    }
+                    memcpy(out + (a - off), db + (a - b0), (size_t)(b - a));
                     free(db);
                 }
             }

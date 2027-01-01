@@ -370,8 +370,10 @@ static int read_inode_bytes(const ext_fs *e, const ext_inode *ino, uint64_t off,
             uint64_t pos = off + done;
             uint64_t fb64 = pos / e->bsize;
             uint32_t fb;
-            if (fb64 > 0xffffffffull)
+            if (fb64 > 0xffffffffull) {
+                free(block);
                 return -1;
+            }
             fb = (uint32_t)fb64;
             uint32_t inner = (uint32_t)(pos % e->bsize);
             size_t chunk = e->bsize - inner;
@@ -384,10 +386,12 @@ static int read_inode_bytes(const ext_fs *e, const ext_inode *ino, uint64_t off,
                 free(block);
                 return -1;
             }
-            if (mapped > 0 || phys == 0 || phys >= e->blocks_count) {
-                memset(out + done, 0, chunk);
-            } else if (read_block(e, phys, block) != 0) {
-                memset(out + done, 0, chunk);
+            if (mapped > 0 || phys == 0) {
+                memset(out + done, 0, chunk); /* hole */
+            } else if (phys >= e->blocks_count || read_block(e, phys, block) != 0) {
+                /* A block that cannot be read is an error, never a run of zeros. */
+                free(block);
+                return -1;
             } else {
                 memcpy(out + done, block + inner, chunk);
             }

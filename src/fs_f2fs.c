@@ -148,7 +148,7 @@ static int node_block(const f2_fs *f, uint32_t nid, uint32_t *blk)
     off = nid / F2_NAT_PER;
     ent = nid % F2_NAT_PER;
     addr = f->nat + (off << 1) - (off & (f->bps - 1));
-    if (f->nat_bitmap_bytes && bit_set(f->nat_bitmap, off))
+    if (f->nat_bitmap_bytes && off / 8 < f->nat_bitmap_bytes && bit_set(f->nat_bitmap, off))
         addr += f->bps;
     if (pread_full(f->fd, raw, sizeof raw, (off_t)addr * F2_BLK + (off_t)ent * 9) != 0)
         return -1;
@@ -167,17 +167,26 @@ static int load_node(const f2_fs *f, uint32_t nid, uint8_t *buf)
 static int dir_slots(int inline_dir, const uint8_t *ino, int *max, int *bitmap, int *reserved, const uint8_t **base)
 {
     if (inline_dir) {
-        uint32_t bytes = 4u * (923u - xattr_addrs(ino) - extra_bytes(ino) / 4u - 1u);
+        uint32_t extra = extra_bytes(ino);
+        uint32_t xattr = xattr_addrs(ino);
+        uint32_t used;
+        uint32_t bytes;
         int entries;
+        if (xattr > 922u || extra / 4u > 922u - xattr)
+            return -1;
+        used = xattr + extra / 4u + 1u;
+        if (used > 923u)
+            return -1;
+        bytes = 4u * (923u - used);
         if (bytes < 40)
             return -1;
         entries = (int)((bytes * 8u) / ((11u + 8u) * 8u + 1u));
         *max = entries;
         *bitmap = (entries + 7) / 8;
         *reserved = (int)bytes - ((11 + 8) * entries + *bitmap);
-        if (F2_INLINE + extra_bytes(ino) + bytes > F2_BLK)
+        if ((uint64_t)F2_INLINE + extra + bytes > F2_BLK)
             return -1;
-        *base = ino + F2_INLINE + extra_bytes(ino);
+        *base = ino + F2_INLINE + extra;
         return 0;
     }
     *max = F2_DIR_MAX;
@@ -619,7 +628,7 @@ static void *f2_open(const char *dev, char *err, size_t errlen)
     nat_bytes = fm_le32(cp + 160);
     if (nat_bytes > sizeof f->nat_bitmap)
         nat_bytes = sizeof f->nat_bitmap;
-    if (192u + sit_bytes + nat_bytes <= F2_BLK) {
+    if (sit_bytes <= F2_BLK - 192u && nat_bytes <= F2_BLK - 192u - sit_bytes) {
         memcpy(f->nat_bitmap, cp + 192 + sit_bytes, nat_bytes);
         f->nat_bitmap_bytes = nat_bytes;
     }

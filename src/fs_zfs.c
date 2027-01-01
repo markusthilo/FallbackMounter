@@ -8,17 +8,26 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
+#include <lz4.h>
+#include <zstd.h>
 
 #define ZFS_LABEL (256 * 1024)
 #define ZFS_UB_OFF (128 * 1024)
 #define ZFS_UB_SIZE 1024
 #define ZFS_UB_COUNT 128
 #define ZFS_MAGIC 0x00bab10cULL
+#define ZFS_COMPRESS_LZJB 3
 #define ZFS_COMPRESS_OFF 2
 #define ZFS_COMPRESS_EMPTY 4
+#define ZFS_COMPRESS_GZIP1 5
+#define ZFS_COMPRESS_GZIP9 13
+#define ZFS_COMPRESS_ZLE 14
 #define ZFS_COMPRESS_LZ4 15
+#define ZFS_COMPRESS_ZSTD 16
 #define ZFS_OT_ZNODE 17
 #define ZFS_OT_SA 44
+#define ZFS_DIRENT_OBJ(v) ((v) & 0xffffffffffffULL)
 #define ZFS_ZBT_MICRO ((1ULL << 63) + 3)
 #define ZFS_ZBT_HEADER ((1ULL << 63) + 1)
 #define ZFS_ZBT_LEAF (1ULL << 63)
@@ -31,12 +40,29 @@ typedef struct zfile {
     uint64_t size;
 } zfile;
 
+typedef struct zfs_sa_attr {
+    char name[24];
+    uint16_t num;
+    uint16_t length;
+} zfs_sa_attr;
+
+typedef struct zfs_sa_layout {
+    uint16_t num;
+    uint16_t ids[32];
+    int nids;
+} zfs_sa_layout;
+
 typedef struct zfs_fs {
     int fd;
     uint8_t meta[512];
     uint64_t root_obj;
     zfile *open[64];
     int nopen;
+    int sa_ready;
+    zfs_sa_attr attrs[32];
+    int nattrs;
+    zfs_sa_layout layouts[64];
+    int nlayouts;
 } zfs_fs;
 
 static int pread_full(int fd, void *buf, size_t n, off_t off)
@@ -104,6 +130,67 @@ static int lz4_block(const uint8_t *src, size_t slen, uint8_t *dst, size_t dlen)
         di += match;
     }
     return 0;
+}
+
+static int lzjb_decompress(const uint8_t *src, size_t slen, uint8_t *dst, size_t dlen)
+{
+    size_t si = 0;
+    size_t di = 0;
+    uint8_t copymap = 0;
+    int copymask = 1 << 7;
+    while (di < dlen) {
+        copymask <<= 1;
+        if (copymask == (1 << 8)) {
+            copymask = 1;
+            if (si >= slen)
+                return -1;
+            copymap = src[si++];
+        }
+        if (copymap & copymask) {
+            int mlen;
+            int offset;
+            size_t cpy;
+            if (si + 2 > slen)
+                return -1;
+            mlen = (src[si] >> 2) + 3;
+            offset = ((src[si] << 8) | src[si + 1]) & 0x3ff;
+            si += 2;
+            if (offset == 0 || (size_t)offset > di)
+                return -1;
+            cpy = di - (size_t)offset;
+            while (mlen-- > 0 && di < dlen)
+                dst[di++] = dst[cpy++];
+        } else {
+            if (si >= slen)
+                return -1;
+            dst[di++] = src[si++];
+        }
+    }
+    return 0;
+}
+
+static int zle_decompress(const uint8_t *src, size_t slen, uint8_t *dst, size_t dlen)
+{
+    size_t si = 0;
+    size_t di = 0;
+    const int n = 64;
+    while (si < slen && di < dlen) {
+        int len = 1 + src[si++];
+        if (len <= n) {
+            if (si + (size_t)len > slen || di + (size_t)len > dlen)
+                return -1;
+            memcpy(dst + di, src + si, (size_t)len);
+            si += (size_t)len;
+            di += (size_t)len;
+        } else {
+            len -= n;
+            if (di + (size_t)len > dlen)
+                return -1;
+            memset(dst + di, 0, (size_t)len);
+            di += (size_t)len;
+        }
+    }
+    return di == dlen ? 0 : -1;
 }
 
 static uint64_t bp_lsize(const uint8_t *bp)
@@ -174,7 +261,52 @@ static int materialise(zfs_fs *z, const uint8_t *bp, uint8_t **out, size_t *outl
     } else if (comp == ZFS_COMPRESS_EMPTY) {
         memset(logical, 0, (size_t)lsize);
     } else if (comp == ZFS_COMPRESS_LZ4) {
-        if (lz4_block(phys, (size_t)psize, logical, (size_t)lsize) != 0) {
+        int ok = -1;
+        if (psize >= 4) {
+            uint32_t csz = fm_be32(phys);
+            if (csz > 0 && (uint64_t)csz + 4u <= psize) {
+                int got = LZ4_decompress_safe((const char *)phys + 4, (char *)logical, (int)csz, (int)lsize);
+                if (got == (int)lsize)
+                    ok = 0;
+            }
+        }
+        if (ok != 0 && lz4_block(phys, (size_t)psize, logical, (size_t)lsize) != 0) {
+            free(phys);
+            free(logical);
+            return -1;
+        }
+    } else if (comp >= ZFS_COMPRESS_GZIP1 && comp <= ZFS_COMPRESS_GZIP9) {
+        uLongf dest = (uLongf)lsize;
+        if (uncompress(logical, &dest, phys, (uLong)psize) != Z_OK || dest != lsize) {
+            free(phys);
+            free(logical);
+            return -1;
+        }
+    } else if (comp == ZFS_COMPRESS_ZSTD) {
+        size_t got;
+        const uint8_t *src = phys;
+        size_t slen = (size_t)psize;
+        if (psize >= 8) {
+            uint32_t csz = fm_be32(phys);
+            if (csz > 0 && (uint64_t)csz + 8u <= psize) {
+                src = phys + 8;
+                slen = csz;
+            }
+        }
+        got = ZSTD_decompress(logical, (size_t)lsize, src, slen);
+        if (ZSTD_isError(got) || got != lsize) {
+            free(phys);
+            free(logical);
+            return -1;
+        }
+    } else if (comp == ZFS_COMPRESS_LZJB) {
+        if (lzjb_decompress(phys, (size_t)psize, logical, (size_t)lsize) != 0) {
+            free(phys);
+            free(logical);
+            return -1;
+        }
+    } else if (comp == ZFS_COMPRESS_ZLE) {
+        if (zle_decompress(phys, (size_t)psize, logical, (size_t)lsize) != 0) {
             free(phys);
             free(logical);
             return -1;
@@ -270,6 +402,8 @@ static int dnode_block(const uint8_t *dn, uint64_t blkid, uint8_t *bp_out)
     uint8_t nlevels = dn[2];
     uint8_t nblkptr = dn[3];
     uint8_t shift = dn[1];
+    if (nblkptr > 3)
+        nblkptr = 3;
     if (nlevels <= 1) {
         if (blkid >= nblkptr)
             return -1;
@@ -294,13 +428,64 @@ static int dnode_block(const uint8_t *dn, uint64_t blkid, uint8_t *bp_out)
     return -1;
 }
 
+static int dnode_data_bp(zfs_fs *z, const uint8_t *dn, uint64_t blkid, uint8_t bp[128])
+{
+    uint8_t nlevels = dn[2];
+    uint8_t nblkptr = dn[3];
+    uint8_t shift = dn[1];
+    uint64_t epb;
+    uint64_t idx;
+    int lvl;
+    uint8_t cur[128];
+    if (nblkptr > 3)
+        nblkptr = 3;
+    if (nlevels == 0 || nlevels > 6 || nblkptr == 0)
+        return -1;
+    if (nlevels == 1)
+        return dnode_block(dn, blkid, bp);
+    if (shift < 7 || shift >= 32)
+        return -1;
+    epb = 1ULL << (shift - 7);
+    if (epb == 0)
+        return -1;
+    idx = blkid;
+    for (lvl = 1; lvl < nlevels; lvl++)
+        idx /= epb;
+    if (idx >= nblkptr)
+        return -1;
+    memcpy(cur, dn + 64 + (size_t)idx * 128, 128);
+    for (lvl = nlevels - 1; lvl >= 1; lvl--) {
+        uint8_t *indirect = NULL;
+        size_t ilen = 0;
+        uint64_t div = 1;
+        uint64_t sub;
+        int k;
+        for (k = 1; k < lvl; k++) {
+            if (div > UINT64_MAX / epb)
+                return -1;
+            div *= epb;
+        }
+        sub = (blkid / div) % epb;
+        if (read_bp(z, cur, &indirect, &ilen, 0) != 0)
+            return -1;
+        if ((sub + 1) * 128 > ilen) {
+            free(indirect);
+            return -1;
+        }
+        memcpy(cur, indirect + (size_t)sub * 128, 128);
+        free(indirect);
+    }
+    memcpy(bp, cur, 128);
+    return 0;
+}
+
 static int dnode_read(zfs_fs *z, const uint8_t *dn, void *dst, size_t n, uint64_t off)
 {
     uint16_t sectors = fm_le16(dn + 8);
     uint32_t blksz = sectors ? ((uint32_t)sectors << 9) : 512;
     uint8_t *out = dst;
     size_t done = 0;
-    if (dn[2] > 2)
+    if (dn[2] > 6)
         return -1;
     while (done < n) {
         uint64_t blkid = (off + done) / blksz;
@@ -309,33 +494,8 @@ static int dnode_read(zfs_fs *z, const uint8_t *dn, void *dst, size_t n, uint64_
         uint8_t *block = NULL;
         size_t len = 0;
         size_t take;
-        if (dn[2] == 2) {
-            uint8_t shift = dn[1];
-            uint32_t per;
-            if (shift >= 32)
-                return -1;
-            per = (1u << shift) / 128;
-            uint32_t which = per ? (uint32_t)(blkid / per) : 0;
-            uint32_t idx = per ? (uint32_t)(blkid % per) : 0;
-            uint8_t ibp[128];
-            uint8_t *indirect = NULL;
-            size_t ilen = 0;
-            if (which >= dn[3] || dnode_block(dn, which, ibp) != 0)
-                return -1;
-            /* dnode_block only returns direct pointers. The level-1 pointer
-               sits in the dnode; read it, then index it. */
-            memcpy(ibp, dn + 64 + (size_t)which * 128, 128);
-            if (read_bp(z, ibp, &indirect, &ilen, 0) != 0)
-                return -1;
-            if ((size_t)(idx + 1) * 128 > ilen) {
-                free(indirect);
-                return -1;
-            }
-            memcpy(bp, indirect + (size_t)idx * 128, 128);
-            free(indirect);
-        } else if (dnode_block(dn, blkid, bp) != 0) {
+        if (dnode_data_bp(z, dn, blkid, bp) != 0)
             return -1;
-        }
         if (read_bp(z, bp, &block, &len, 0) != 0)
             return -1;
         if (skip >= len) {
@@ -540,6 +700,126 @@ static int zap_lookup(zfs_fs *z, const uint8_t *dn, const char *key, uint64_t *v
     return -1;
 }
 
+static int zap_leaf_raw(const uint8_t *leaf, uint32_t blksz, const char *want, uint8_t *out, size_t outcap,
+                        size_t *outlen)
+{
+    uint32_t nchunks;
+    uint32_t i;
+    if (blksz < 48 || fm_le64(leaf) != ZFS_ZBT_LEAF || fm_le32(leaf + 24) != ZFS_LEAF_MAGIC)
+        return -1;
+    nchunks = (blksz - 48) / 24;
+    for (i = 0; i < nchunks; i++) {
+        const uint8_t *ch = leaf + 48 + i * 24;
+        char name[256];
+        uint16_t nlen, nchn, vchn, vlen;
+        uint8_t isize;
+        uint32_t npos;
+        size_t nbytes;
+        size_t copied = 0;
+        if (ch[0] != 252)
+            continue;
+        isize = ch[1];
+        nchn = fm_le16(ch + 4);
+        nlen = fm_le16(ch + 6);
+        vchn = fm_le16(ch + 8);
+        vlen = fm_le16(ch + 10);
+        if (nlen == 0 || nlen >= sizeof name || nchn >= nchunks)
+            continue;
+        npos = 0;
+        while (npos < nlen && nchn < nchunks) {
+            const uint8_t *arr = leaf + 48 + nchn * 24;
+            unsigned k;
+            if (arr[0] != 251)
+                break;
+            for (k = 0; k < 21 && npos < nlen; k++)
+                name[npos++] = (char)arr[1 + k];
+            nchn = fm_le16(arr + 22);
+        }
+        if (npos && name[npos - 1] == '\0')
+            npos--;
+        name[npos] = '\0';
+        if (strcmp(name, want) != 0)
+            continue;
+        if (isize == 0 || vchn >= nchunks)
+            return -1;
+        nbytes = (size_t)vlen * isize;
+        if (nbytes > outcap)
+            nbytes = outcap;
+        while (copied < nbytes && vchn < nchunks) {
+            const uint8_t *arr = leaf + 48 + vchn * 24;
+            size_t take = nbytes - copied;
+            if (arr[0] != 251)
+                break;
+            if (take > 21)
+                take = 21;
+            memcpy(out + copied, arr + 1, take);
+            copied += take;
+            vchn = fm_le16(arr + 22);
+        }
+        *outlen = copied;
+        return copied ? 0 : -1;
+    }
+    return -1;
+}
+
+static int zap_lookup_raw(zfs_fs *z, const uint8_t *dn, const char *key, uint8_t *out, size_t outcap, size_t *outlen)
+{
+    uint16_t sectors = fm_le16(dn + 8);
+    uint32_t blksz = sectors ? ((uint32_t)sectors << 9) : 512;
+    uint8_t *block = malloc(blksz);
+    if (!block)
+        return -1;
+    if (dnode_read(z, dn, block, blksz, 0) != 0) {
+        free(block);
+        return -1;
+    }
+    if (fm_le64(block) == ZFS_ZBT_HEADER) {
+        uint64_t nblks = fm_le64(block + 24);
+        uint64_t shift = fm_le64(block + 32);
+        uint64_t salt = fm_le64(block + 80);
+        uint64_t hash;
+        uint64_t idx;
+        uint8_t ptr[8];
+        uint8_t *leaf;
+        uint64_t leafblk;
+        int rc;
+        free(block);
+        if (nblks == 0 || nblks > 65536 || shift > 16 || blksz < 8)
+            return -1;
+        leaf = malloc(blksz);
+        if (!leaf)
+            return -1;
+        hash = zap_crc64(salt, key);
+        idx = shift ? (hash >> (64 - shift)) : 0;
+        if (idx >= nblks * (blksz / 8) || dnode_read(z, dn, ptr, 8, blksz + idx * 8) != 0) {
+            free(leaf);
+            return -1;
+        }
+        leafblk = fm_le64(ptr);
+        rc = dnode_read(z, dn, leaf, blksz, leafblk * blksz) == 0
+                 ? zap_leaf_raw(leaf, blksz, key, out, outcap, outlen)
+                 : -1;
+        free(leaf);
+        return rc;
+    }
+    if (fm_le64(block) == ZFS_ZBT_MICRO) {
+        size_t i;
+        for (i = 40; i + 64 <= blksz; i += 64) {
+            const char *name = (const char *)(block + i + 14);
+            size_t nmax = 64 - 14;
+            if (name[0] && strnlen(name, nmax) < nmax && strcmp(name, key) == 0) {
+                size_t n = outcap < 8 ? outcap : 8;
+                memcpy(out, block + i, n);
+                *outlen = n;
+                free(block);
+                return 0;
+            }
+        }
+    }
+    free(block);
+    return -1;
+}
+
 static int load_object(zfs_fs *z, uint64_t obj, uint8_t dn[512])
 {
     return dnode_read(z, z->meta, dn, 512, obj * 512);
@@ -677,6 +957,60 @@ static int zfs_open_dataset(zfs_fs *z, uint64_t dsl_dir_obj, char *err, size_t e
         return -1;
     }
     z->root_obj = root_obj;
+    z->sa_ready = 0;
+    z->nattrs = 0;
+    z->nlayouts = 0;
+    {
+        uint64_t sa_obj = 0;
+        uint8_t sadn[512];
+        uint8_t raw[8];
+        size_t rawlen = 0;
+        uint64_t registry = 0;
+        uint64_t layouts = 0;
+        if (zap_lookup(z, master, "SA_ATTRS", &sa_obj) == 0 && sa_obj && load_object(z, sa_obj, sadn) == 0 &&
+            zap_lookup_raw(z, sadn, "REGISTRY", raw, sizeof raw, &rawlen) == 0 && rawlen >= 8) {
+            uint8_t rdn[512];
+            uint8_t ldn[512];
+            registry = fm_le64(raw);
+            if (zap_lookup_raw(z, sadn, "LAYOUTS", raw, sizeof raw, &rawlen) == 0 && rawlen >= 8)
+                layouts = fm_le64(raw);
+            if (registry && load_object(z, registry, rdn) == 0) {
+                static const char *names[] = {"ZPL_ATIME", "ZPL_MTIME", "ZPL_CTIME", "ZPL_CRTIME", "ZPL_GEN",
+                                              "ZPL_MODE",  "ZPL_SIZE",  "ZPL_PARENT", "ZPL_LINKS",  "ZPL_XATTR",
+                                              "ZPL_RDEV",  "ZPL_FLAGS", "ZPL_UID",    "ZPL_GID",    "ZPL_SYMLINK",
+                                              NULL};
+                int n;
+                for (n = 0; names[n] && z->nattrs < 32; n++) {
+                    uint64_t packed = 0;
+                    if (zap_lookup(z, rdn, names[n], &packed) != 0)
+                        continue;
+                    snprintf(z->attrs[z->nattrs].name, sizeof z->attrs[z->nattrs].name, "%s", names[n]);
+                    z->attrs[z->nattrs].num = (uint16_t)(packed & 0xffffu);
+                    z->attrs[z->nattrs].length = (uint16_t)((packed >> 24) & 0xffffu);
+                    z->nattrs++;
+                }
+            }
+            if (layouts && load_object(z, layouts, ldn) == 0) {
+                unsigned layout;
+                for (layout = 0; layout < 64 && z->nlayouts < 64; layout++) {
+                    char key[8];
+                    uint8_t buf[64];
+                    size_t got = 0;
+                    unsigned i;
+                    snprintf(key, sizeof key, "%u", layout);
+                    if (zap_lookup_raw(z, ldn, key, buf, sizeof buf, &got) != 0 || got < 2)
+                        continue;
+                    z->layouts[z->nlayouts].num = (uint16_t)layout;
+                    z->layouts[z->nlayouts].nids = 0;
+                    for (i = 0; i + 1 < got && z->layouts[z->nlayouts].nids < 32; i += 2)
+                        z->layouts[z->nlayouts].ids[z->layouts[z->nlayouts].nids++] = fm_le16(buf + i);
+                    z->nlayouts++;
+                }
+            }
+            if (z->nattrs && z->nlayouts)
+                z->sa_ready = 1;
+        }
+    }
     return 0;
 }
 
@@ -851,12 +1185,106 @@ static void zfs_close(void *priv)
     free(z);
 }
 
-static int znode_info(const uint8_t *dn, int *mode, uint64_t *size)
+static const zfs_sa_attr *sa_attr_by_num(const zfs_fs *z, uint16_t num)
+{
+    int i;
+    for (i = 0; i < z->nattrs; i++) {
+        if (z->attrs[i].num == num)
+            return &z->attrs[i];
+    }
+    return NULL;
+}
+
+static const zfs_sa_layout *sa_layout_by_num(const zfs_fs *z, uint16_t num)
+{
+    int i;
+    for (i = 0; i < z->nlayouts; i++) {
+        if (z->layouts[i].num == num)
+            return &z->layouts[i];
+    }
+    return NULL;
+}
+
+static int sa_find(const zfs_fs *z, const uint8_t *buf, size_t buflen, const char *name, const uint8_t **val,
+                   uint16_t *vlen)
+{
+    uint16_t info;
+    uint16_t layout_num;
+    uint16_t hdrsz;
+    const zfs_sa_layout *layout;
+    size_t off;
+    int vari = 0;
+    int i;
+    if (!z->sa_ready || buflen < 8 || fm_le32(buf) != ZFS_SA_MAGIC)
+        return -1;
+    info = fm_le16(buf + 4);
+    layout_num = info & 0x3ffu;
+    hdrsz = (uint16_t)(((info >> 10) & 0x3fu) * 8u);
+    if (layout_num == 0)
+        layout_num = 1;
+    if (hdrsz < 8 || hdrsz > buflen)
+        return -1;
+    layout = sa_layout_by_num(z, layout_num);
+    if (!layout)
+        return -1;
+    off = hdrsz;
+    for (i = 0; i < layout->nids; i++) {
+        const zfs_sa_attr *attr = sa_attr_by_num(z, layout->ids[i]);
+        uint16_t len;
+        if (!attr)
+            return -1;
+        len = attr->length;
+        if (len == 0) {
+            if (8u + (size_t)vari * 2u + 2u > hdrsz)
+                return -1;
+            len = fm_le16(buf + 6 + vari * 2);
+            vari++;
+        }
+        if (off + len > buflen)
+            return -1;
+        if (strcmp(attr->name, name) == 0) {
+            *val = buf + off;
+            *vlen = len;
+            return 0;
+        }
+        off += len;
+        off = (off + 7u) & ~7u;
+    }
+    return -1;
+}
+
+static int znode_info(zfs_fs *z, const uint8_t *dn, int *mode, uint64_t *size)
 {
     uint16_t bonuslen = 0;
     const uint8_t *bonus = dnode_bonus(dn, &bonuslen);
-    if (dn[4] == ZFS_OT_SA)
-        return -1;
+    if (dn[4] == ZFS_OT_SA || (bonuslen >= 8 && fm_le32(bonus) == ZFS_SA_MAGIC)) {
+        const uint8_t *val = NULL;
+        uint16_t vlen = 0;
+        uint8_t *spill = NULL;
+        size_t splen = 0;
+        int rc = -1;
+        if (sa_find(z, bonus, bonuslen, "ZPL_MODE", &val, &vlen) == 0 && vlen >= 8)
+            *mode = (int)fm_le64(val);
+        else
+            *mode = (dn[0] == 20 || dn[0] == 21) ? S_IFDIR | 0555 : S_IFREG | 0444;
+        if (sa_find(z, bonus, bonuslen, "ZPL_SIZE", &val, &vlen) == 0 && vlen >= 8) {
+            *size = fm_le64(val);
+            rc = 0;
+        } else if (!bp_empty(dn + 384) && read_bp(z, dn + 384, &spill, &splen, 0) == 0) {
+            if (sa_find(z, spill, splen, "ZPL_SIZE", &val, &vlen) == 0 && vlen >= 8) {
+                *size = fm_le64(val);
+                rc = 0;
+            }
+            if (sa_find(z, spill, splen, "ZPL_MODE", &val, &vlen) == 0 && vlen >= 8)
+                *mode = (int)fm_le64(val);
+            free(spill);
+        }
+        if (rc != 0) {
+            *size = 0;
+            rc = 0;
+        }
+        return rc;
+    }
     if (bonuslen >= 88) {
         *mode = (int)fm_le64(bonus + 72);
         *size = fm_le64(bonus + 80);
@@ -884,6 +1312,9 @@ static int walk(zfs_fs *z, const char *path, uint8_t dn[512], int *root)
         *root = 0;
         if (zap_lookup(z, dn, part, &child) != 0 || child == 0)
             return -1;
+        child = ZFS_DIRENT_OBJ(child);
+        if (child == 0)
+            return -1;
         obj = child;
         if (load_object(z, obj, dn) != 0)
             return -1;
@@ -900,11 +1331,11 @@ static int zfs_getattr(void *priv, const char *path, struct stat *st)
     uint64_t size = 0;
     if (walk(z, path, dn, &root) != 0)
         return -ENOENT;
-    if (znode_info(dn, &mode, &size) != 0)
+    if (znode_info(z, dn, &mode, &size) != 0)
         return -EIO;
     memset(st, 0, sizeof *st);
     st->st_mode = mode ? mode : (S_IFREG | 0444);
-    if (root || dn[0] == 20)
+    if (root || dn[0] == 20 || dn[0] == 21)
         st->st_mode = (st->st_mode & ~S_IFMT) | S_IFDIR;
     st->st_nlink = 1;
     st->st_size = S_ISDIR(st->st_mode) ? 0 : (off_t)size;
@@ -952,7 +1383,7 @@ static int zfs_readdir(void *priv, const char *path, int (*cb)(void *, const cha
     struct zdir_list ls;
     if (walk(z, path, dn, &root) != 0)
         return -ENOENT;
-    if (!root && dn[0] != 20 && dn[0] != 21)
+    if (!root && dn[0] != 20 && dn[0] != 21 && dn[0] != 17 && dn[4] != ZFS_OT_SA)
         return -ENOTDIR;
     ls.cb = cb;
     ls.user = user;
@@ -971,11 +1402,22 @@ static int zfs_readlink(void *priv, const char *path, char *buf, size_t buflen)
         return -EINVAL;
     if (walk(z, path, dn, &root) != 0)
         return -ENOENT;
-    if (znode_info(dn, &mode, &size) != 0 || !S_ISLNK(mode))
+    if (znode_info(z, dn, &mode, &size) != 0 || !S_ISLNK(mode))
         return -EINVAL;
     n = size < buflen - 1 ? (size_t)size : buflen - 1;
-    if (n && dnode_read(z, dn, buf, n, 0) != 0)
-        return -EIO;
+    if (n) {
+        uint16_t bonuslen = 0;
+        const uint8_t *bonus = dnode_bonus(dn, &bonuslen);
+        const uint8_t *val = NULL;
+        uint16_t vlen = 0;
+        if (sa_find(z, bonus, bonuslen, "ZPL_SYMLINK", &val, &vlen) == 0 && vlen) {
+            if (n > vlen)
+                n = vlen;
+            memcpy(buf, val, n);
+        } else if (dnode_read(z, dn, buf, n, 0) != 0) {
+            return -EIO;
+        }
+    }
     buf[n] = '\0';
     return 0;
 }
@@ -991,9 +1433,9 @@ static int zfs_open_file(void *priv, const char *path, uint64_t *fh)
     int i;
     if (walk(z, path, dn, &root) != 0)
         return -ENOENT;
-    if (znode_info(dn, &mode, &size) != 0)
+    if (znode_info(z, dn, &mode, &size) != 0)
         return -EIO;
-    if (S_ISDIR(mode) || root || dn[0] == 20)
+    if (S_ISDIR(mode) || root || dn[0] == 20 || dn[0] == 21)
         return -EISDIR;
     if (S_ISLNK(mode) || !S_ISREG(mode))
         return -EPERM;

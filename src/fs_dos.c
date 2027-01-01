@@ -48,19 +48,23 @@ static int pread_full(int fd, void *buf, size_t n, off_t off)
     return got == n ? 0 : -1;
 }
 
+/* A FAT entry that cannot be read is not the end of the chain: the file would silently end
+   early. fat_next() reports it with this value. */
+#define FAT_IOERR 0xffffffffu
+
 static uint32_t fat_next(dos_fs *d, uint32_t cluster)
 {
     if (d->exfat || d->fat_bits == 32) {
         uint32_t v;
         if (pread_full(d->fd, &v, 4, (off_t)d->fat_off + (off_t)cluster * 4) != 0)
-            return 0x0fffffff;
+            return FAT_IOERR;
         v &= 0x0fffffff;
         return v;
     }
     if (d->fat_bits == 16) {
         uint16_t v;
         if (pread_full(d->fd, &v, 2, (off_t)d->fat_off + (off_t)cluster * 2) != 0)
-            return 0xffff;
+            return FAT_IOERR;
         return v;
     }
     {
@@ -68,7 +72,7 @@ static uint32_t fat_next(dos_fs *d, uint32_t cluster)
         uint8_t b[2];
         uint32_t v;
         if (pread_full(d->fd, b, 2, (off_t)d->fat_off + pos) != 0)
-            return 0xfff;
+            return FAT_IOERR;
         v = b[0] | (b[1] << 8);
         if (cluster & 1)
             v >>= 4;
@@ -132,9 +136,15 @@ static int read_chain(dos_fs *d, uint32_t cluster, uint32_t size, int nofat, voi
             cluster++;
         else
             cluster = fat_next(d, cluster);
+        if (cluster == FAT_IOERR)
+            return -1;
         if (index > 1000000)
             break;
     }
+    /* The chain ended before the size in the directory entry was reached. What was read is
+       returned; the next read then fails instead of pretending the file ends here. */
+    if (done < n && done == 0)
+        return -1;
     return (int)done;
 }
 
@@ -278,6 +288,10 @@ static int read_dir_bytes(dos_fs *d, uint32_t cluster, uint32_t fixed_off, uint3
             }
             used += d->cluster_bytes;
             c = fat_next(d, c);
+            if (c == FAT_IOERR) {
+                free(buf);
+                return -1;
+            }
         }
         *out = buf;
         *outlen = used;
@@ -506,12 +520,15 @@ static void *dos_open_common(const char *dev, int exfat, char *err, size_t errle
         }
         d->bps = 1u << bpb[108];
         d->spc = 1u << bpb[109];
-        d->cluster_bytes = d->bps * d->spc;
-        if (d->cluster_bytes == 0 || d->cluster_bytes > 32u * 1024u * 1024u) {
-            snprintf(err, errlen, "exFAT geometry is not usable");
-            close(d->fd);
-            free(d);
-            return NULL;
+        {
+            uint64_t cluster_bytes = (uint64_t)d->bps * d->spc;
+            if (cluster_bytes == 0 || cluster_bytes > 32u * 1024u * 1024u) {
+                snprintf(err, errlen, "exFAT geometry is not usable");
+                close(d->fd);
+                free(d);
+                return NULL;
+            }
+            d->cluster_bytes = (uint32_t)cluster_bytes;
         }
         d->fat_off = fm_le32(bpb + 80) * d->bps;
         fat_len = fm_le32(bpb + 84);

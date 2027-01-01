@@ -186,9 +186,12 @@ static int read_block(udf_fs *fs, uint32_t loc, uint16_t part, uint8_t *buf)
         uint32_t tloc = fs->maps[part].spare[0];
         if (tloc && pread_full(fs->fd, tbl, fs->bsize > sizeof tbl ? sizeof tbl : fs->bsize,
                                (off_t)tloc * fs->bsize) == 0) {
+            uint32_t got = fs->bsize > sizeof tbl ? (uint32_t)sizeof tbl : fs->bsize;
             nent = fm_le16(tbl + 48);
             if (nent > 200)
                 nent = 200;
+            if (got < 56 || 56u + (uint32_t)nent * 8u > got)
+                nent = got > 56 ? (uint16_t)((got - 56u) / 8u) : 0;
             for (e = 0; e < nent; e++) {
                 uint32_t o = fm_le32(tbl + 56 + e * 8);
                 uint32_t m = fm_le32(tbl + 56 + e * 8 + 4);
@@ -272,8 +275,10 @@ static int parse_fe(udf_fs *fs, uint8_t *raw, uint32_t raw_len, udf_icb *icb)
     icb->raw = raw;
     icb->raw_len = raw_len;
     icb->block = fs->bsize;
-    if (fe_base + icb->ea_len + icb->ad_len > raw_len && !icb->in_icb)
-        icb->ad_len = raw_len > fe_base + icb->ea_len ? raw_len - fe_base - icb->ea_len : 0;
+    if (fe_base > raw_len || icb->ea_len > raw_len - fe_base)
+        return -1;
+    if (icb->ad_len > raw_len - fe_base - icb->ea_len)
+        icb->ad_len = raw_len - fe_base - icb->ea_len;
     return 0;
 }
 
@@ -345,7 +350,11 @@ static int collect_ads(udf_fs *fs, const udf_icb *icb, udf_ad *ads, int max, int
             }
             alen = fm_le32(blk + 20);
             aoff = 24;
-            while (aoff + adsz <= 24 + alen && *n < max) {
+            if (fs->bsize < 24 || alen > fs->bsize - 24) {
+                free(blk);
+                return -1;
+            }
+            while (aoff + adsz <= 24 + alen && aoff + adsz <= fs->bsize && *n < max) {
                 uint32_t r2 = fm_le32(blk + aoff);
                 ads[*n].len = ad_len(r2);
                 ads[*n].type = ad_kind(r2);
@@ -523,20 +532,24 @@ static int find_vds(udf_fs *fs, uint32_t loc, uint32_t len)
 {
     uint32_t i, n = (len + fs->bsize - 1) / fs->bsize;
     uint8_t *blk;
+    uint32_t got;
     int got_pd = 0, got_lvd = 0;
     if (n > 256)
         n = 256;
+    got = fs->bsize;
     blk = malloc(fs->bsize);
     if (!blk)
         return -1;
     for (i = 0; i < n; i++) {
         uint16_t tag;
-        if (pread_full(fs->fd, blk, fs->bsize, (off_t)(loc + i) * fs->bsize) != 0)
+        if (pread_full(fs->fd, blk, got, (off_t)(loc + i) * got) != 0)
             break;
         tag = fm_le16(blk);
         if (tag == 8)
             break;
         if (tag == 5 && !got_pd) {
+            if (got < 196)
+                continue;
             fs->maps[0].kind = 0;
             fs->maps[0].part_num = fm_le16(blk + 22);
             fs->maps[0].start = fm_le32(blk + 188);
@@ -545,28 +558,35 @@ static int find_vds(udf_fs *fs, uint32_t loc, uint32_t len)
             got_pd = 1;
         }
         if (tag == 6) {
-            uint32_t maplen = fm_le32(blk + 264);
-            uint32_t nmaps = fm_le32(blk + 268);
+            uint32_t maplen;
+            uint32_t nmaps;
             uint32_t off = 440;
             uint32_t m;
             uint32_t pd_start = fs->maps[0].start;
             uint32_t pd_len = fs->maps[0].length;
             uint16_t pd_num = fs->maps[0].part_num;
-            fs->bsize = fm_le32(blk + 212);
-            if (fs->bsize < 512 || fs->bsize > 65536)
+            uint32_t new_bsize;
+            if (got < 272)
+                continue;
+            maplen = fm_le32(blk + 264);
+            nmaps = fm_le32(blk + 268);
+            new_bsize = fm_le32(blk + 212);
+            if (new_bsize >= 512 && new_bsize <= 65536)
+                fs->bsize = new_bsize;
+            else
                 fs->bsize = 2048;
             fs->root_loc = fm_le32(blk + 252);
             fs->root_part = fm_le16(blk + 256);
             if (nmaps > 8)
                 nmaps = 8;
             fs->nmaps = 0;
-            for (m = 0; m < nmaps && off + 2 <= 440 + maplen && off + 2 <= fs->bsize; m++) {
+            for (m = 0; m < nmaps && off + 2 <= 440 + maplen && off + 2 <= got; m++) {
                 uint8_t type = blk[off];
                 uint8_t mlen = blk[off + 1];
-                if (mlen < 2)
+                if (mlen < 2 || off + mlen > got)
                     break;
                 memset(&fs->maps[fs->nmaps], 0, sizeof fs->maps[0]);
-                if (type == 1) {
+                if (type == 1 && mlen >= 6) {
                     fs->maps[fs->nmaps].kind = 0;
                     fs->maps[fs->nmaps].part_num = fm_le16(blk + off + 4);
                 } else if (type == 2 && mlen >= 64) {

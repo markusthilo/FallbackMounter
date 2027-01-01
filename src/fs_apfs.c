@@ -286,6 +286,8 @@ static uint64_t inode_dstream_size(const uint8_t *ino, uint16_t vlen, uint64_t *
     if (n > 64)
         return 0;
     desc = 96;
+    if (desc + (uint32_t)n * 4u > vlen)
+        return 0;
     data = desc + (uint32_t)n * 4;
     for (i = 0; i < n; i++) {
         uint8_t type = ino[desc + i * 4];
@@ -492,8 +494,11 @@ static int read_extent(apfs_fs *fs, uint64_t dstream, uint64_t off, void *buf, s
         uint32_t i;
         uint64_t pos = off + done;
         int found = 0;
-        if (fs_find_leaf(fs, dstream, TYPE_FILE_EXTENT, pos, node, &it) != 0)
-            break;
+        if (fs_find_leaf(fs, dstream, TYPE_FILE_EXTENT, pos, node, &it) != 0) {
+            /* the extent tree cannot be read here: an error, not the end of the file */
+            free(node);
+            return -1;
+        }
         for (i = 0; i < it.nkeys; i++) {
             const uint8_t *key, *val;
             uint16_t klen, vlen;
@@ -516,8 +521,11 @@ static int read_extent(apfs_fs *fs, uint64_t dstream, uint64_t off, void *buf, s
                     memset(out + done, 0, chunk);
                 } else {
                     uint64_t disk = phys * fs->bsize + inner;
-                    if (disk + chunk > fs->size || pread_full(fs->fd, out + done, chunk, (off_t)disk) != 0)
-                        memset(out + done, 0, chunk);
+                    if (disk + chunk > fs->size || pread_full(fs->fd, out + done, chunk, (off_t)disk) != 0) {
+                        /* an extent that cannot be read is an error, not zeros */
+                        free(node);
+                        return -1;
+                    }
                 }
                 done += chunk;
                 found = 1;

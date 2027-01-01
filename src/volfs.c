@@ -590,7 +590,10 @@ int fm_volfs_open_file(fm_volfs *fs, const char *path, uint64_t *fh)
 
 int fm_volfs_pread(fm_volfs *fs, uint64_t fh, void *buf, size_t n, off_t off)
 {
-    return fs->pread(fs->priv, fh, buf, n, off);
+    /* The readers report a failed read as -1 or as a negative errno. -1 would reach the
+       caller as EPERM; what happened is an I/O error. */
+    int got = fs->pread(fs->priv, fh, buf, n, off);
+    return got == -1 ? -EIO : got;
 }
 
 void fm_volfs_release(fm_volfs *fs, uint64_t fh)

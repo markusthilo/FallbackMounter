@@ -2315,9 +2315,9 @@ static void help_screen(void)
     draw_text(" The volume mounts exist only while the image is mounted.", 0, NULL);
     draw_text(" umount removes those mounts.", 0, NULL);
     draw_text(" Mount, export, and unmount need root.", 0, NULL);
-    draw_text(" export IMAGE... TARGETDIR copies volumes into <md5>_content_p1 and <md5>_meta_p1.", 0, NULL);
-    draw_text(" Archives and virtual disks in that copy are opened beside the file as NAME.content.", 0, NULL);
-    draw_text(" File metadata includes the original path, type, MD5, and SHA1.", 0, NULL);
+    draw_text(" export IMAGE... TARGETDIR copies each volume into <image-name>/<partition>.", 0, NULL);
+    draw_text(" Archives stay closed unless export is given -d 1 or more, which writes NAME._content_.", 0, NULL);
+    draw_text(" export -c FILE and -s FILE write paths, metadata, MD5, and SHA1 as CSV or SQLite.", 0, NULL);
     draw_text(" Export carves the image, each partition, and unknown container files.", 0, NULL);
     draw_text(" --no-carving skips carving. --carving-only carves without copying files.", 0, NULL);
     draw_text(" Mount and export take --passphrase and --pass-list.", 0, NULL);
@@ -2330,6 +2330,7 @@ static void help_screen(void)
     draw_text(" An encrypted archive uses --passphrase or --pass-list.", 0, NULL);
     draw_text(" AFF is read by this program.", 0, NULL);
     draw_text(" Filesystems are read by this program. Kernel filesystem drivers are not used.", 0, NULL);
+    draw_text(" Runtime needs the Linux kernel: FUSE, NBD, device-mapper, and bind mounts.", 0, NULL);
     draw_text(" ", 0, NULL);
     draw_text(" A path field is the first control. Tab completes it, then moves on.", 0, NULL);
     draw_text(" [ Browse ] opens the arrow-key list. Buttons are [ Label ].", 0, NULL);

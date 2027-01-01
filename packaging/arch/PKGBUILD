@@ -4,14 +4,14 @@
 # Dry run: ./packaging/arch/push-aur.sh --dry-run
 
 pkgname=fallbackmounter-git
-pkgver=0.2.0.alpha.r5.g6c652e4
+pkgver=0.2.0.alpha.r6.g6299c95
 pkgrel=1
 pkgdesc='Read-only mounter for raw disks, block devices, and forensic images'
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url='https://github.com/markusthilo/FallbackMounter'
 license=('GPL-2.0-or-later')
 depends=()
-makedepends=('git' 'gcc' 'make' 'gzip')
+makedepends=('git' 'gcc' 'make' 'gzip' 'linux-api-headers')
 optdepends=()
 provides=('fallbackmounter')
 conflicts=('fallbackmounter')

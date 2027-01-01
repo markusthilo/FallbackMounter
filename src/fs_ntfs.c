@@ -77,7 +77,7 @@ static int64_t signed_le(const uint8_t *p, int n)
         return 0;
     for (i = 0; i < n; i++)
         v |= (uint64_t)p[i] << (8 * i);
-    if (p[n - 1] & 0x80)
+    if (n < 8 && (p[n - 1] & 0x80))
         v |= ~0ull << (8 * n);
     return (int64_t)v;
 }
@@ -346,7 +346,7 @@ static int walk_index(const nt_fs *fs, const uint8_t *rec, const char *want, uin
         const uint8_t *val;
         uint32_t eoff;
         int hops = 0;
-        if (voff + vlen > fm_le32(root + 4) || vlen < 32)
+        if ((uint64_t)voff + vlen > fm_le32(root + 4) || vlen < 32)
             return 0;
         val = root + voff;
         eoff = 16 + fm_le32(val + 16);
@@ -619,9 +619,14 @@ static int read_compressed(const nt_fs *fs, const uint8_t *data, uint64_t off, v
                 if ((int64_t)vcn >= runs[i].vcn && (int64_t)vcn < runs[i].vcn + runs[i].len) {
                     if (runs[i].lcn >= 0) {
                         uint64_t disk = (uint64_t)(runs[i].lcn + ((int64_t)vcn - runs[i].vcn)) * fs->cluster;
-                        if (disk + fs->cluster <= fs->size &&
-                            pread_full(fs->fd, raw + c * fs->cluster, fs->cluster, (off_t)disk) == 0)
-                            sparse = 0;
+                        if (disk + fs->cluster > fs->size ||
+                            pread_full(fs->fd, raw + c * fs->cluster, fs->cluster, (off_t)disk) != 0) {
+                            /* an allocated cluster that cannot be read is an error, not a hole */
+                            free(raw);
+                            free(plain);
+                            return -1;
+                        }
+                        sparse = 0;
                     }
                     break;
                 }
@@ -666,7 +671,7 @@ static int read_data(const nt_fs *fs, const uint8_t *rec, uint64_t off, void *bu
             return 0;
         if (off + n > vlen)
             n = (size_t)(vlen - off);
-        if (voff + off + n > fm_le32(data + 4))
+        if ((uint64_t)voff + (uint64_t)off + n > fm_le32(data + 4))
             return -1;
         memcpy(out, data + voff + off, n);
         return (int)n;
@@ -701,8 +706,11 @@ static int read_data(const nt_fs *fs, const uint8_t *rec, uint64_t off, void *bu
                     } else {
                         uint64_t disk = (uint64_t)(runs[i].lcn + ((int64_t)vcn - runs[i].vcn)) * fs->cluster;
                         if (disk + fs->cluster > fs->size ||
-                            pread_full(fs->fd, cluster, fs->cluster, (off_t)disk) != 0)
-                            memset(cluster, 0, fs->cluster);
+                            pread_full(fs->fd, cluster, fs->cluster, (off_t)disk) != 0) {
+                            /* an allocated cluster that cannot be read is an error, not zeros */
+                            free(cluster);
+                            return -1;
+                        }
                     }
                     found = 1;
                     break;
@@ -883,7 +891,7 @@ static int nt_readlink(void *priv, const char *path, char *buf, size_t buflen)
         return -EIO;
     }
     rp = find_attr(rec, fs->rec_size, AT_REPARSE, NULL);
-    if (!rp || rp[8] || fm_le32(rp + 16) < 20) {
+    if (!rp || rp[8] || fm_le32(rp + 16) < 16) {
         free(rec);
         return -EINVAL;
     }
@@ -892,18 +900,46 @@ static int nt_readlink(void *priv, const char *path, char *buf, size_t buflen)
         uint32_t alen = fm_le32(rp + 4);
         uint32_t n = fm_le32(rp + 16);
         const uint8_t *v;
+        uint32_t tag;
+        unsigned path_base;
+        uint16_t subst_off, subst_len, print_off, print_len;
+        const uint8_t *name;
         if (voff < 24 || (uint32_t)voff + n > alen || rp + voff + n > rec + fs->rec_size) {
             free(rec);
             return -EIO;
         }
         v = rp + voff;
-        off = fm_le16(v + 16);
-        len = fm_le16(v + 18);
-        if (20u + off + len > n) {
+        tag = fm_le32(v);
+        if (tag == 0xa000000cu) {
+            if (n < 20) {
+                free(rec);
+                return -EIO;
+            }
+            path_base = 20;
+        } else if (tag == 0xa0000003u) {
+            path_base = 16;
+        } else {
+            free(rec);
+            return -EINVAL;
+        }
+        subst_off = fm_le16(v + 8);
+        subst_len = fm_le16(v + 10);
+        print_off = fm_le16(v + 12);
+        print_len = fm_le16(v + 14);
+        if (print_len && (print_len & 1u) == 0 && path_base + print_off + print_len <= n) {
+            off = print_off;
+            len = print_len;
+        } else if (subst_len && (subst_len & 1u) == 0 && path_base + subst_off + subst_len <= n) {
+            off = subst_off;
+            len = subst_len;
+        } else {
             free(rec);
             return -EIO;
         }
-        utf16_to_utf8(v + 20 + off, len / 2, buf, buflen);
+        name = v + path_base + off;
+        utf16_to_utf8(name, len / 2, buf, buflen);
+        if (strncmp(buf, "\\??\\", 4) == 0)
+            memmove(buf, buf + 4, strlen(buf + 4) + 1);
     }
     free(rec);
     return 0;

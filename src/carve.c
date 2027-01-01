@@ -1004,6 +1004,13 @@ static int write_range(fm_image *img, uint64_t start, uint64_t end, const char *
     return 0;
 }
 
+static int locate_signatures(char *out, size_t outlen);
+
+int fm_find_pronom(char *out, size_t outlen)
+{
+    return locate_signatures(out, outlen);
+}
+
 static int locate_signatures(char *out, size_t outlen)
 {
     const char *env = getenv("FALLBACKMOUNTER_PRONOM");

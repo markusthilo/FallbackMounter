@@ -135,6 +135,8 @@ static int resolve_ptr(nilfs_fs *fs, int phys_ok, uint64_t ptr, uint64_t *phys)
     return dat_translate(fs, ptr, phys);
 }
 
+/* Block lookups return 0 when the block is mapped, 1 when it is a hole and -1 when the
+   mapping cannot be read. Only a hole may be presented as zeros. */
 static int btree_lookup(nilfs_fs *fs, const uint8_t *node, int root, int phys_ok, uint64_t key, uint64_t *ptr,
                         int depth)
 {
@@ -144,8 +146,10 @@ static int btree_lookup(nilfs_fs *fs, const uint8_t *node, int root, int phys_ok
     const uint8_t *keys;
     const uint8_t *ptrs;
     int i, pick = -1;
-    if (depth > 14 || !nch)
+    if (depth > 14)
         return -1;
+    if (!nch)
+        return 1;
     if (root)
         ncmax = NILFS_BTREE_ROOT_MAX;
     else
@@ -162,10 +166,14 @@ static int btree_lookup(nilfs_fs *fs, const uint8_t *node, int root, int phys_ok
             break;
     }
     if (pick < 0)
-        return -1;
+        return 1;
     *ptr = fm_le64(ptrs + pick * 8);
-    if (level == 1)
-        return *ptr ? 0 : -1;
+    if (level == 1) {
+        /* a leaf maps single blocks: another key means this block is a hole */
+        if (fm_le64(keys + pick * 8) != key || !*ptr)
+            return 1;
+        return 0;
+    }
     {
         uint64_t child_phys = 0;
         uint8_t *child;
@@ -192,22 +200,23 @@ static int bmap_lookup(nilfs_fs *fs, const nilfs_inode *ino, int phys_ok, uint64
         return btree_lookup(fs, raw, 1, phys_ok, key, ptr, 0);
     }
     if (key > NILFS_DIRECT_MAX)
-        return -1;
+        return 1;
     *ptr = ino->bmap[1 + key];
-    return *ptr ? 0 : -1;
+    return *ptr ? 0 : 1;
 }
 
 static int read_file_block(nilfs_fs *fs, const nilfs_inode *ino, int phys_ok, uint64_t blkoff, uint8_t *buf)
 {
     uint64_t ptr = 0, phys = 0;
-    if (bmap_lookup(fs, ino, phys_ok, blkoff, &ptr) != 0) {
-        memset(buf, 0, fs->bsize);
+    int rc = bmap_lookup(fs, ino, phys_ok, blkoff, &ptr);
+    if (rc < 0)
+        return -1;
+    if (rc > 0) {
+        memset(buf, 0, fs->bsize); /* hole */
         return 0;
     }
-    if (resolve_ptr(fs, phys_ok, ptr, &phys) != 0) {
-        memset(buf, 0, fs->bsize);
-        return 0;
-    }
+    if (resolve_ptr(fs, phys_ok, ptr, &phys) != 0)
+        return -1;
     return read_phys(fs, phys, buf);
 }
 
@@ -416,7 +425,12 @@ static int open_nilfs(nilfs_fs *fs)
         return -1;
     if (fm_le16(sb + 6) != 0x3434)
         return -1;
-    fs->bsize = 1u << (fm_le32(sb + 20) + 10);
+    {
+        uint32_t log_bsize = fm_le32(sb + 20);
+        if (log_bsize > 6)
+            return -1;
+        fs->bsize = 1u << (log_bsize + 10);
+    }
     fs->last_cno = fm_le64(sb + 56);
     fs->last_pseg = fm_le64(sb + 64);
     fs->inode_size = fm_le16(sb + 144);
@@ -426,10 +440,16 @@ static int open_nilfs(nilfs_fs *fs)
         return -1;
     if (fs->inode_size < 128)
         fs->inode_size = 128;
+    if (fs->inode_size > fs->bsize || 16u + 2u * fs->inode_size > fs->bsize)
+        return -1;
     if (fs->dat_entry < 32)
         fs->dat_entry = 32;
+    if (fs->dat_entry > fs->bsize)
+        return -1;
     if (fs->cp_size < 192)
         fs->cp_size = 192;
+    if (fs->cp_size > fs->bsize)
+        return -1;
     if (pread_full(fs->fd, sum, sizeof sum, (off_t)fs->last_pseg * fs->bsize) != 0)
         return -1;
     if (fm_le32(sum + 8) != 0x1eaffa11u)
